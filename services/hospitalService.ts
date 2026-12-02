@@ -374,6 +374,108 @@ function filterLocalHospitals(
 }
 
 /**
+ * Mengambil daftar fasilitas kesehatan AKTIF khusus untuk halaman Hospital Finder sisi User.
+ * - Menggunakan sumber data yang sama dengan Admin Hospital Management (`public.hospitals`).
+ * - Hanya menampilkan fasilitas dengan `is_active = true`.
+ * - Tidak menggunakan data dummy palsu jika tabel kosong atau terjadi error jaringan.
+ */
+export async function getUserActiveHospitals(
+  options: HospitalQueryOptions = {}
+): Promise<HospitalQueryResult> {
+  const {
+    search = '',
+    typeFilter = 'all',
+    page = 1,
+    pageSize = 10,
+  } = options;
+
+  let query = supabase
+    .from('hospitals')
+    .select('*', { count: 'exact' })
+    .eq('is_active', true);
+
+  const cleanSearch = search.trim();
+  if (cleanSearch) {
+    query = query.or(
+      `name.ilike.%${cleanSearch}%,address.ilike.%${cleanSearch}%,city.ilike.%${cleanSearch}%`
+    );
+  }
+
+  if (typeFilter && typeFilter !== 'all') {
+    query = query.eq('facility_type', typeFilter);
+  }
+
+  const from = (page - 1) * pageSize;
+  const to = from + pageSize - 1;
+
+  query = query.order('name', { ascending: true }).range(from, to);
+
+  const { data, count, error } = await query;
+
+  if (error) {
+    if (error.code === 'PGRST205' || error.message.toLowerCase().includes('does not exist')) {
+      return {
+        hospitals: [],
+        totalCount: 0,
+        page,
+        pageSize,
+        totalPages: 1,
+        isSupabaseTableMissing: true,
+      };
+    }
+    throw new Error(
+      error.message || 'Gagal memuat daftar fasilitas kesehatan dari Supabase.'
+    );
+  }
+
+  const totalCount = count ?? 0;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+
+  return {
+    hospitals: (data as Hospital[]) || [],
+    totalCount,
+    page,
+    pageSize,
+    totalPages,
+    isSupabaseTableMissing: false,
+  };
+}
+
+/**
+ * Membangun URL Petunjuk Arah (Google Maps Directions) hanya jika alamat tujuan valid.
+ * Jika koordinat perangkat User tersedia dan valid, digunakan sebagai titik awal (origin).
+ * Mengembalikan null apabila alamat fasilitas tidak tersedia.
+ */
+export function buildHospitalDirectionsUrl(
+  hospital: Pick<Hospital, 'name' | 'address' | 'city'>,
+  originCoords?: { latitude: number; longitude: number } | null
+): string | null {
+  const cleanAddress = hospital.address?.trim() || '';
+  if (!cleanAddress) {
+    return null;
+  }
+
+  const destinationParts = [
+    hospital.name.trim(),
+    cleanAddress,
+    hospital.city?.trim() || '',
+  ].filter((part) => part.length > 0);
+
+  const destinationQuery = encodeURIComponent(destinationParts.join(', '));
+
+  if (
+    originCoords &&
+    Number.isFinite(originCoords.latitude) &&
+    Number.isFinite(originCoords.longitude)
+  ) {
+    const originQuery = `${originCoords.latitude},${originCoords.longitude}`;
+    return `https://www.google.com/maps/dir/?api=1&origin=${originQuery}&destination=${destinationQuery}`;
+  }
+
+  return `https://www.google.com/maps/dir/?api=1&destination=${destinationQuery}`;
+}
+
+/**
  * Menghitung total data fasilitas kesehatan aktual dari tabel hospitals di Supabase.
  * Digunakan untuk metrik kartu statistik pada Dashboard Admin.
  */

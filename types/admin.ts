@@ -94,6 +94,7 @@ export interface HospitalQueryResult {
   page: number;
   pageSize: number;
   totalPages: number;
+  isSupabaseTableMissing?: boolean;
 }
 
 // ===== Health Education Management =====
@@ -304,8 +305,37 @@ export interface SOSQueryOptions {
   search?: string;
   typeFilter?: string; // 'all' | SOSEmergencyType
   statusFilter?: string; // 'all' | SOSStatus
+  channelFilter?: 'all' | SOSChannel;
   page?: number;
   pageSize?: number;
+}
+
+export type SOSChannel = 'family_contact' | 'ambulance_demo';
+
+export interface ParsedSOSSimulationMeta {
+  isSimulation: boolean;
+  channel: SOSChannel | 'unknown';
+  channelLabel: string;
+  targetLabel: string | null;
+  cleanNotes: string;
+}
+
+export interface CreateSOSSimulationParams {
+  channel: SOSChannel;
+  targetName: string;
+  targetRelationOrCode?: string | null;
+  emergencyType: SOSEmergencyType;
+  userNotes?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  locationAccuracy?: number | null;
+  locationUsed: boolean;
+}
+
+export interface CreateSOSSimulationResult {
+  record: SOSRequest;
+  savedToSupabase: boolean;
+  storageMessage: string;
 }
 
 export interface SOSStatusSummary {
@@ -323,6 +353,7 @@ export interface SOSQueryResult {
   pageSize: number;
   totalPages: number;
   summary: SOSStatusSummary;
+  isSupabaseTableMissing?: boolean;
 }
 
 export interface UpdateSOSStatusParams {

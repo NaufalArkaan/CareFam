@@ -104,6 +104,14 @@ function RootNavigation() {
         <Stack.Screen name="index" options={{ title: "CareFam" }} />
         <Stack.Screen name="login" options={{ title: "Masuk" }} />
         <Stack.Screen name="dashboard" options={{ title: "Dashboard" }} />
+        <Stack.Screen
+          name="hospital-finder"
+          options={{ title: "Hospital Finder" }}
+        />
+        <Stack.Screen
+          name="emergency-sos"
+          options={{ title: "Emergency SOS (Simulasi)" }}
+        />
 
         {/* Fitur Family Management (Modul 2) */}
         <Stack.Screen

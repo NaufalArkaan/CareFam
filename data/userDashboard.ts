@@ -24,15 +24,15 @@ export const USER_FEATURES: FeatureItem[] = [
     description: 'Pencarian rumah sakit',
     icon: '🏥',
     route: '/hospital-finder',
-    status: 'soon',
+    status: 'active',
   },
   {
     id: 4,
     title: 'Emergency SOS',
-    description: 'Bantuan darurat',
+    description: 'Simulasi bantuan darurat keluarga',
     icon: '🚨',
     route: '/emergency-sos',
-    status: 'soon',
+    status: 'active',
   },
   {
     id: 5,
