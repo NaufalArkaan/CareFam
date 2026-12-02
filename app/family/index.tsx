@@ -25,6 +25,10 @@ import {
 } from "../../services/familyService";
 import { styles } from "../../styles/family.styles";
 import { FamilyMember } from "../../types";
+import {
+  triggerLightImpact,
+  triggerSelectionHaptic,
+} from "../../utils/haptics";
 
 export default function FamilyManagementScreen() {
   // RUBRIK Modul 2: useRouter untuk navigasi imperatif (Robi)
@@ -104,11 +108,15 @@ export default function FamilyManagementScreen() {
 
   // Handler memilih profil anggota untuk dipantau
   const handleSelectMember = (id: string) => {
+    if (id !== selectedMemberId) {
+      void triggerSelectionHaptic();
+    }
     setSelectedMemberId(id);
   };
 
   // CHECKPOINT 1: Handler navigasi imperatif menggunakan router.push()
   const handleAddMember = () => {
+    void triggerLightImpact();
     rout.push("/family/add");
   };
 
@@ -210,11 +218,32 @@ export default function FamilyManagementScreen() {
 
         {/* Baris Ringkasan & Tombol Aksi */}
         <View style={styles.topActions}>
-          <Text style={styles.memberCountText}>
-            {members.length > 0
-              ? `${members.length} anggota keluarga terdaftar`
-              : "Belum ada anggota terdaftar"}
-          </Text>
+          <View style={{ flex: 1, marginRight: 10 }}>
+            <Text style={styles.memberCountText}>
+              {members.length > 0
+                ? `${members.length} anggota keluarga terdaftar`
+                : "Belum ada anggota terdaftar"}
+            </Text>
+            {members.length > 0 ? (
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: colors.primary,
+                  fontWeight: "600",
+                  marginTop: 2,
+                }}
+              >
+                {(() => {
+                  const activeMember = members.find(
+                    (member) => member.id === selectedMemberId,
+                  );
+                  return activeMember
+                    ? `✓ Dipantau: ${activeMember.name} (${activeMember.relationship})`
+                    : "Belum ada profil yang dipilih";
+                })()}
+              </Text>
+            ) : null}
+          </View>
 
           <Pressable
             accessibilityRole="button"

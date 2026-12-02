@@ -8,6 +8,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   ActivityIndicator,
+  Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Header } from '../../components/common/Header';
@@ -16,6 +17,11 @@ import { addStoredFamilyMember } from '../../data/familyMembers';
 import { addFamilyMemberToDatabase } from '../../services/familyService';
 import { colors } from '../../constants/theme';
 import { styles } from '../../styles/family.styles';
+import {
+  triggerSelectionHaptic,
+  triggerSuccessHaptic,
+  triggerWarningHaptic,
+} from '../../utils/haptics';
 
 const RELATIONSHIP_OPTIONS = [
   'Kepala Keluarga',
@@ -46,6 +52,7 @@ export default function AddFamilyMemberScreen() {
   const handleSubmit = async () => {
     // Validasi sederhana: field wajib tidak boleh kosong
     if (!name.trim() || !birthDate.trim() || !relationship.trim()) {
+      void triggerWarningHaptic();
       setErrorMessage('Field dengan tanda (*) wajib diisi: Nama, Tanggal Lahir, dan Hubungan.');
       return;
     }
@@ -64,6 +71,16 @@ export default function AddFamilyMemberScreen() {
 
       // 2. Simpan juga ke local store untuk sinkronisasi state instan
       addStoredFamilyMember(savedMember);
+      void triggerSuccessHaptic();
+
+      if (Platform.OS === 'web') {
+        window.alert(`"${savedMember.name}" berhasil ditambahkan ke daftar keluarga!`);
+      } else {
+        Alert.alert(
+          'Berhasil',
+          `"${savedMember.name}" berhasil ditambahkan ke daftar keluarga.`
+        );
+      }
 
       // CHECKPOINT 3: Menggunakan router.replace() — kembali ke daftar
       router.replace('/family');
@@ -78,6 +95,17 @@ export default function AddFamilyMemberScreen() {
         emergencyContact: emergencyContact.trim() || undefined,
       };
       addStoredFamilyMember(fallbackMember);
+      void triggerSuccessHaptic();
+
+      if (Platform.OS === 'web') {
+        window.alert(`"${fallbackMember.name}" tersimpan secara lokal.`);
+      } else {
+        Alert.alert(
+          'Tersimpan',
+          `"${fallbackMember.name}" berhasil disimpan secara lokal.`
+        );
+      }
+
       router.replace('/family');
     } finally {
       setIsSubmitting(false);
@@ -175,7 +203,12 @@ export default function AddFamilyMemberScreen() {
                       styles.chip,
                       isSelected && styles.chipSelected,
                     ]}
-                    onPress={() => setRelationship(option)}
+                    onPress={() => {
+                      if (relationship !== option) {
+                        void triggerSelectionHaptic();
+                      }
+                      setRelationship(option);
+                    }}
                   >
                     <Text
                       style={[

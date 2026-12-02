@@ -29,6 +29,13 @@ import {
 } from '../../types/admin';
 import { styles, sosColors } from '../../styles/adminSOS.styles';
 import { adminColors } from '../../styles/adminDashboard.styles';
+import {
+  triggerErrorHaptic,
+  triggerHeavyImpact,
+  triggerMediumImpact,
+  triggerSelectionHaptic,
+  triggerSuccessHaptic,
+} from '../../utils/haptics';
 
 // Filter Kategori Darurat
 interface TypeFilterItem {
@@ -183,6 +190,7 @@ export default function AdminSOSScreen() {
   const handleCallPhone = (phone: string) => {
     const clean = phone.replace(/[^0-9+]/g, '');
     if (!clean) return;
+    void triggerHeavyImpact();
     Linking.openURL(`tel:${clean}`).catch(() => {
       Alert.alert('Kontak Darurat', `Nomor telepon pelapor: ${phone}`);
     });
@@ -192,6 +200,7 @@ export default function AdminSOSScreen() {
   const handleSaveStatus = async () => {
     if (!selectedSOS) return;
 
+    void triggerMediumImpact();
     setIsSavingStatus(true);
     try {
       const updated = await updateSOSStatus(selectedSOS.id, {
@@ -205,6 +214,7 @@ export default function AdminSOSScreen() {
         prev.map((r) => (r.id === updated.id ? updated : r))
       );
 
+      void triggerSuccessHaptic();
       if (Platform.OS === 'web') {
         window.alert('Status penanganan SOS berhasil disimpan!');
       } else {
@@ -212,8 +222,12 @@ export default function AdminSOSScreen() {
       }
 
       loadRequests(page, true);
-    } catch (err: any) {
-      const msg = err?.message || 'Gagal menyimpan status penanganan SOS.';
+    } catch (err: unknown) {
+      void triggerErrorHaptic();
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Gagal menyimpan status penanganan SOS.';
       if (Platform.OS === 'web') {
         window.alert(`Gagal: ${msg}`);
       } else {
@@ -763,7 +777,12 @@ export default function AdminSOSScreen() {
                                 styles.statusOptionButton,
                                 isCurrent && styles.statusOptionButtonActive,
                               ]}
-                              onPress={() => setEditStatus(stat)}
+                              onPress={() => {
+                                if (editStatus !== stat) {
+                                  void triggerSelectionHaptic();
+                                }
+                                setEditStatus(stat);
+                              }}
                             >
                               <Ionicons
                                 name={badge.icon}
