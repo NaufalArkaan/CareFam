@@ -5,6 +5,7 @@ import { Header } from '../components/common/Header';
 import { InfoCard } from '../components/cards/InfoCard';
 import { FeatureCard } from '../components/cards/FeatureCard';
 import { WeatherCard } from '../components/cards/WeatherCard';
+import { LocationCard } from '../components/cards/LocationCard';
 import { USER_FEATURES } from '../data/userDashboard';
 import { getGreeting } from '../utils/userDashboard';
 import { getSummaryText, isFullWidthCard } from '../utils/features';
@@ -125,6 +126,12 @@ export default function UserDashboardScreen() {
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Kondisi Cuaca Hari Ini</Text>
           <WeatherCard />
+        </View>
+
+        {/* RUBRIK Modul 5: Native Device Access — Expo Location / GPS (Naufal) */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>Lokasi Perangkat</Text>
+          <LocationCard />
         </View>
 
         {/* Seksi Layanan Keluarga */}
