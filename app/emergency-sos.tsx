@@ -40,12 +40,14 @@ import {
   SOSStatus,
 } from '../types/admin';
 import {
+  cancelSosVibration,
   triggerErrorHaptic,
-  triggerHeavyImpact,
   triggerLightImpact,
   triggerMediumImpact,
   triggerSelectionHaptic,
-  triggerSuccessHaptic,
+  triggerSosAlertHaptic,
+  triggerSosConfirmHaptic,
+  triggerSosSuccessHaptic,
   triggerWarningHaptic,
 } from '../utils/haptics';
 
@@ -185,6 +187,9 @@ export default function UserEmergencySOSScreen() {
   useEffect(() => {
     void loadFamilyData();
     void loadHistory();
+    return () => {
+      cancelSosVibration();
+    };
   }, [loadFamilyData, loadHistory]);
 
   const handleBack = () => {
@@ -196,20 +201,21 @@ export default function UserEmergencySOSScreen() {
     }
   };
 
-  // Langkah 3 & 4: Tekan tombol SOS -> tampilkan konfirmasi wajib
+  // Langkah 3 & 4: Tekan tombol SOS -> picu getaran tegas SOS & tampilkan konfirmasi wajib
   const handlePressSosButton = () => {
-    void triggerHeavyImpact();
+    void triggerSosAlertHaptic();
     setSubmitError(null);
     setIsConfirmModalVisible(true);
   };
 
   const handleConfirmSos = () => {
-    void triggerMediumImpact();
+    void triggerSosConfirmHaptic();
     setIsConfirmModalVisible(false);
     setIsSosConfirmed(true);
   };
 
   const handleResetSimulationFlow = () => {
+    cancelSosVibration();
     void triggerLightImpact();
     setIsSosConfirmed(false);
     setUseLocationForDemo(false);
@@ -286,7 +292,7 @@ export default function UserEmergencySOSScreen() {
         locationUsed: canAttachLocation,
       });
 
-      void triggerSuccessHaptic();
+      void triggerSosSuccessHaptic();
       setSimulationResult(result);
       setSimulationNotes('');
       await loadHistory(true);
@@ -987,6 +993,7 @@ export default function UserEmergencySOSScreen() {
                 accessibilityLabel="Batalkan simulasi SOS"
                 style={styles.secondarySmallButton}
                 onPress={() => {
+                  cancelSosVibration();
                   void triggerLightImpact();
                   setIsConfirmModalVisible(false);
                 }}

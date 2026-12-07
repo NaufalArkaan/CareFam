@@ -168,13 +168,27 @@ export default function UserDashboardScreen() {
         {/* Seksi Berita & Edukasi Kesehatan Terkini */}
         {recentArticles.length > 0 ? (
           <View style={styles.section}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <View>
+            <View
+              style={{
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                alignItems: 'flex-start',
+                gap: 12,
+                marginBottom: 12,
+              }}
+            >
+              <View style={{ flex: 1, minWidth: 0 }}>
                 <Text style={styles.sectionTitle}>Berita & Edukasi Kesehatan</Text>
                 <Text style={styles.sectionSummary}>Rujukan medis preventif keluarga</Text>
               </View>
               <Link href="/education" asChild>
-                <Pressable>
+                <Pressable
+                  style={{
+                    flexShrink: 0,
+                    paddingVertical: 4,
+                    paddingLeft: 4,
+                  }}
+                >
                   <Text style={{ fontSize: 13, fontWeight: '700', color: colors.primary }}>
                     Lihat Semua →
                   </Text>
@@ -195,13 +209,17 @@ export default function UserDashboardScreen() {
                 }}
                 onPress={() => router.push(`/education/${art.id}` as any)}
               >
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                  <View style={{ backgroundColor: '#EFF6FF', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6 }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                  <View style={{ backgroundColor: '#EFF6FF', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, flexShrink: 0 }}>
                     <Text style={{ fontSize: 11, fontWeight: '700', color: colors.primary }}>
                       {art.category}
                     </Text>
                   </View>
-                  <Text style={{ fontSize: 11, color: colors.muted }}>
+                  <Text
+                    style={{ fontSize: 11, color: colors.muted, flexShrink: 1, textAlign: 'right' }}
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                  >
                     {art.author_name || 'Tim Medis CareFam'}
                   </Text>
                 </View>

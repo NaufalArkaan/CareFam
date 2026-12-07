@@ -302,7 +302,7 @@ export default function UserMedicalRecordsScreen() {
 
                 {/* Pasien */}
                 <View style={styles.patientBadge}>
-                  <Text style={styles.patientBadgeText}>
+                  <Text style={styles.patientBadgeText} numberOfLines={1} ellipsizeMode="tail">
                     👤 {item.patient_name} {item.relationship ? `(${item.relationship})` : ''}
                   </Text>
                 </View>
@@ -348,7 +348,11 @@ export default function UserMedicalRecordsScreen() {
                     <Text style={{ fontSize: 13 }}>
                       {item.attachment_url ? '📎' : '📄'}
                     </Text>
-                    <Text style={styles.fileIndicatorText}>
+                    <Text
+                      style={styles.fileIndicatorText}
+                      numberOfLines={1}
+                      ellipsizeMode="middle"
+                    >
                       {item.attachment_url
                         ? item.file_name || '1 Berkas Terlampir'
                         : 'Tanpa Berkas Digital'}
