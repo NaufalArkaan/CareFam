@@ -1,12 +1,22 @@
 import * as Notifications from "expo-notifications";
-import { Stack, useRouter, useSegments } from "expo-router";
+import {
+  Stack,
+  usePathname,
+  useRootNavigationState,
+  useRouter,
+  useSegments,
+} from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { SplashScreenView } from "../components/common/SplashScreenView";
 import { AuthProvider, useAuth } from "../context/AuthContext";
 import { configureForegroundNotificationHandler } from "../services/localNotificationService";
+import {
+  extractNotificationResponseData,
+  routeToNotificationDestination,
+} from "../services/notificationRoutingService";
 import { recordIncomingNotification } from "../services/pushNotificationService";
 
 // Tahan native splash screen agar tidak tertutup sebelum custom splash siap (Hanya native Android & iOS)
@@ -20,6 +30,15 @@ configureForegroundNotificationHandler();
 // Flag tingkat modul: menandakan apakah splash screen cold start sudah pernah selesai
 let isColdStartSplashFinished = false;
 
+// Deduplikasi tingkat modul agar cold-start / hot reload tidak memicu navigasi ganda
+const handledNotificationKeys = new Set<string>();
+
+interface PendingNotificationTap {
+  key: string;
+  data: unknown;
+  source: "background_tap" | "cold_start";
+}
+
 /**
  * Route Protection Guard & Splash Transition Controller
  * Mengonsumsi AuthContext dan useSegments() dari Expo Router untuk mengamankan navigasi,
@@ -29,15 +48,19 @@ let isColdStartSplashFinished = false;
 function RootNavigation() {
   const { session, user, isLoading } = useAuth();
   const segments = useSegments();
+  const pathname = usePathname();
+  const rootNavigationState = useRootNavigationState();
   const router = useRouter();
+  const isRouterReady = Boolean(rootNavigationState?.key);
 
   // State untuk mengontrol keberadaan custom splash screen di memori (Hanya saat Cold Start)
   const [isSplashMounted, setIsSplashMounted] = useState(
     !isColdStartSplashFinished
   );
 
-  // Deduplikasi ID notifikasi agar interaksi background/cold-start tidak menavigasi ganda
-  const handledNotificationIdsRef = useRef<Set<string>>(new Set());
+  // Antrean respons notifikasi yang menunggu router & status auth siap
+  const [pendingNotification, setPendingNotification] =
+    useState<PendingNotificationTap | null>(null);
 
   // Sembunyikan native splash screen begitu JS engine siap (Hanya native Android & iOS)
   useEffect(() => {
@@ -46,62 +69,125 @@ function RootNavigation() {
     }
   }, []);
 
-  // Penanganan notifikasi cross-platform: Foreground, Background (ketukan), dan Closed (Cold-Start)
+  // CHECKPOINT 2 & 4: Pasang listener notifikasi SEKALI saat mount & bersihkan dengan .remove()
   useEffect(() => {
-    if (Platform.OS === "web" || isLoading) {
+    if (Platform.OS === "web") {
       return;
     }
 
-    const isAuthenticated = Boolean(session && user);
+    let isMounted = true;
 
-    const handleNotificationTap = (
+    const enqueueNotificationTap = (
       response: Notifications.NotificationResponse,
       source: "background_tap" | "cold_start"
     ) => {
       const notifId = response.notification.request.identifier;
-      if (handledNotificationIdsRef.current.has(notifId)) {
+      const dedupeKey = notifId
+        ? `${notifId}:${response.actionIdentifier}`
+        : `${source}:${response.notification.date}`;
+
+      if (handledNotificationKeys.has(dedupeKey)) {
         return;
       }
-      handledNotificationIdsRef.current.add(notifId);
+      if (handledNotificationKeys.size >= 100) {
+        handledNotificationKeys.clear();
+      }
+      handledNotificationKeys.add(dedupeKey);
 
-      const summary = recordIncomingNotification(response.notification, source);
-      if (isAuthenticated && summary.targetRoute) {
-        router.push(summary.targetRoute);
+      recordIncomingNotification(response.notification, source);
+
+      if (isMounted) {
+        setPendingNotification({
+          key: dedupeKey,
+          data: extractNotificationResponseData(response),
+          source,
+        });
       }
     };
 
-    // 1. Foreground: notifikasi diterima saat aplikasi aktif
+    // 1. Foreground: notifikasi tiba saat aplikasi aktif (tampilan banner diatur handler Naufal)
     const receivedSub = Notifications.addNotificationReceivedListener(
       (notification) => {
         recordIncomingNotification(notification, "foreground");
       }
     );
 
-    // 2. Background: pengguna mengetuk notifikasi saat aplikasi di latar belakang
+    // 2. Background / Tap: pengguna mengetuk notifikasi saat aplikasi aktif/latar belakang
     const responseSub = Notifications.addNotificationResponseReceivedListener(
       (response) => {
-        handleNotificationTap(response, "background_tap");
+        enqueueNotificationTap(response, "background_tap");
       }
     );
 
-    // 3. Closed / Cold-Start: aplikasi diluncurkan dari ketukan notifikasi saat tertutup
-    let isMounted = true;
+    // 3. Cold-Start: memeriksa respons yang meluncurkan aplikasi dari kondisi dihentikan
     Notifications.getLastNotificationResponseAsync()
       .then((lastResponse) => {
         if (isMounted && lastResponse) {
-          handleNotificationTap(lastResponse, "cold_start");
+          enqueueNotificationTap(lastResponse, "cold_start");
         }
       })
       .catch(() => {
         // Abaikan jika platform tidak menyediakan last notification response
       });
 
+    // CHECKPOINT 4: Bersihkan setiap subscription dengan .remove() saat unmount
     return () => {
       isMounted = false;
       receivedSub.remove();
       responseSub.remove();
     };
-  }, [isLoading, session, user, router]);
+  }, []);
+
+  // CHECKPOINT 3: Eksekusi perutean notifikasi secara aman setelah router & Auth Guard siap
+  useEffect(() => {
+    if (!pendingNotification || isLoading || !isRouterReady) {
+      return;
+    }
+
+    const currentSegments: readonly string[] = segments;
+    const firstSegment = currentSegments[0];
+    const secondSegment = currentSegments[1];
+    const isUserLogin = firstSegment === "login";
+    const isAdminLogin = firstSegment === "admin" && secondSegment === "login";
+    const inPublicAuthGroup = isUserLogin || isAdminLogin;
+    const isAtRootIndex = firstSegment === undefined || firstSegment === "index";
+
+    const isAuthenticated = Boolean(session && user);
+    if (!isAuthenticated) {
+      setPendingNotification(null);
+      return;
+    }
+
+    // Tunggu Auth Guard memindahkan layar dari '/' atau '/login' ke homeRoute terlebih dahulu
+    if (inPublicAuthGroup || isAtRootIndex) {
+      return;
+    }
+
+    const isAdmin =
+      user?.email === "admin@carefam.test" ||
+      user?.user_metadata?.role === "admin";
+
+    const tapToRoute = pendingNotification;
+    setPendingNotification(null);
+
+    routeToNotificationDestination({
+      data: tapToRoute.data,
+      router,
+      isAuthenticated,
+      isAdmin,
+      isRouterReady,
+      currentPathname: pathname,
+    });
+  }, [
+    pendingNotification,
+    isLoading,
+    isRouterReady,
+    session,
+    user,
+    segments,
+    pathname,
+    router,
+  ]);
 
   useEffect(() => {
     // 1. Tahan seluruh proses redirect selama pemulihan sesi awal (rehydration)

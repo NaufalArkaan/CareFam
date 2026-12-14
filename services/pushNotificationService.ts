@@ -8,6 +8,13 @@ import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 import appConfigJson from '../app.json';
 
+import {
+  AllowedNotificationRoute,
+  resolveNotificationPayload,
+} from './notificationRoutingService';
+
+export type { AllowedNotificationRoute } from './notificationRoutingService';
+
 export const PUSH_NOTIFICATION_CHANNEL_ID = 'carefam-push-alerts';
 export const PUSH_NOTIFICATION_CHANNEL_NAME = 'Pemberitahuan Push CareFam';
 
@@ -39,16 +46,6 @@ export type NotificationArrivalSource =
   | 'foreground'
   | 'background_tap'
   | 'cold_start';
-
-export type AllowedNotificationRoute =
-  | '/dashboard'
-  | '/medical-records'
-  | '/family'
-  | '/health-reminder'
-  | '/push-notifications'
-  | '/hospital-finder'
-  | '/emergency-sos'
-  | '/education';
 
 export interface PushRuntimeInfo {
   environment: PushRuntimeEnvironment;
@@ -134,18 +131,6 @@ export interface ReceivedNotificationSummary {
   targetRoute: AllowedNotificationRoute | null;
   receivedAt: string;
 }
-
-const ALLOWED_SCREEN_ROUTE_MAP: Readonly<Record<string, AllowedNotificationRoute>> =
-  {
-    dashboard: '/dashboard',
-    'medical-records': '/medical-records',
-    family: '/family',
-    'health-reminder': '/health-reminder',
-    'push-notifications': '/push-notifications',
-    'hospital-finder': '/hospital-finder',
-    'emergency-sos': '/emergency-sos',
-    education: '/education',
-  };
 
 let cachedRegistration: {
   token: string;
@@ -1113,11 +1098,7 @@ export async function copyPushTokenToClipboardAsync(
 export function resolveNotificationTargetRoute(
   data: unknown
 ): AllowedNotificationRoute | null {
-  if (!isRecord(data)) return null;
-  const rawScreen = data.screen;
-  if (typeof rawScreen !== 'string') return null;
-  const normalized = rawScreen.trim().replace(/^\/+/, '').toLowerCase();
-  return ALLOWED_SCREEN_ROUTE_MAP[normalized] ?? null;
+  return resolveNotificationPayload(data).targetRoute;
 }
 
 export function recordIncomingNotification(
