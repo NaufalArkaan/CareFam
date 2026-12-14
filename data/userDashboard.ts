@@ -50,6 +50,14 @@ export const USER_FEATURES: FeatureItem[] = [
     route: '/education',
     status: 'active',
   },
+  {
+    id: 7,
+    title: 'Push Notification',
+    description: 'Pendaftaran token push & uji notifikasi jarak jauh',
+    icon: '🔔',
+    route: '/push-notifications',
+    status: 'active',
+  },
 ];
 
 // RUBRIK: Type & Array of Objects

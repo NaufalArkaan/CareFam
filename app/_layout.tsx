@@ -1,11 +1,13 @@
+import * as Notifications from "expo-notifications";
 import { Stack, useRouter, useSegments } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { SplashScreenView } from "../components/common/SplashScreenView";
 import { AuthProvider, useAuth } from "../context/AuthContext";
 import { configureForegroundNotificationHandler } from "../services/localNotificationService";
+import { recordIncomingNotification } from "../services/pushNotificationService";
 
 // Tahan native splash screen agar tidak tertutup sebelum custom splash siap (Hanya native Android & iOS)
 if (Platform.OS !== "web") {
@@ -34,12 +36,72 @@ function RootNavigation() {
     !isColdStartSplashFinished
   );
 
+  // Deduplikasi ID notifikasi agar interaksi background/cold-start tidak menavigasi ganda
+  const handledNotificationIdsRef = useRef<Set<string>>(new Set());
+
   // Sembunyikan native splash screen begitu JS engine siap (Hanya native Android & iOS)
   useEffect(() => {
     if (Platform.OS !== "web") {
       SplashScreen.hideAsync().catch(() => {});
     }
   }, []);
+
+  // Penanganan notifikasi cross-platform: Foreground, Background (ketukan), dan Closed (Cold-Start)
+  useEffect(() => {
+    if (Platform.OS === "web" || isLoading) {
+      return;
+    }
+
+    const isAuthenticated = Boolean(session && user);
+
+    const handleNotificationTap = (
+      response: Notifications.NotificationResponse,
+      source: "background_tap" | "cold_start"
+    ) => {
+      const notifId = response.notification.request.identifier;
+      if (handledNotificationIdsRef.current.has(notifId)) {
+        return;
+      }
+      handledNotificationIdsRef.current.add(notifId);
+
+      const summary = recordIncomingNotification(response.notification, source);
+      if (isAuthenticated && summary.targetRoute) {
+        router.push(summary.targetRoute);
+      }
+    };
+
+    // 1. Foreground: notifikasi diterima saat aplikasi aktif
+    const receivedSub = Notifications.addNotificationReceivedListener(
+      (notification) => {
+        recordIncomingNotification(notification, "foreground");
+      }
+    );
+
+    // 2. Background: pengguna mengetuk notifikasi saat aplikasi di latar belakang
+    const responseSub = Notifications.addNotificationResponseReceivedListener(
+      (response) => {
+        handleNotificationTap(response, "background_tap");
+      }
+    );
+
+    // 3. Closed / Cold-Start: aplikasi diluncurkan dari ketukan notifikasi saat tertutup
+    let isMounted = true;
+    Notifications.getLastNotificationResponseAsync()
+      .then((lastResponse) => {
+        if (isMounted && lastResponse) {
+          handleNotificationTap(lastResponse, "cold_start");
+        }
+      })
+      .catch(() => {
+        // Abaikan jika platform tidak menyediakan last notification response
+      });
+
+    return () => {
+      isMounted = false;
+      receivedSub.remove();
+      responseSub.remove();
+    };
+  }, [isLoading, session, user, router]);
 
   useEffect(() => {
     // 1. Tahan seluruh proses redirect selama pemulihan sesi awal (rehydration)
@@ -119,6 +181,10 @@ function RootNavigation() {
         <Stack.Screen
           name="health-reminder"
           options={{ title: "Pengingat Kesehatan" }}
+        />
+        <Stack.Screen
+          name="push-notifications"
+          options={{ title: "Push Notification" }}
         />
 
         {/* Fitur Family Management (Modul 2) */}
