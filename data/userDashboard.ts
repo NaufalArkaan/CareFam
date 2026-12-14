@@ -40,7 +40,7 @@ export const USER_FEATURES: FeatureItem[] = [
     description: 'Pengingat dan pencatatan kesehatan seluruh anggota keluarga',
     icon: '⏰',
     route: '/health-reminder',
-    status: 'soon',
+    status: 'active',
   },
   {
     id: 6,

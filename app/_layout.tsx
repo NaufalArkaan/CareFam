@@ -5,11 +5,15 @@ import { useEffect, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { SplashScreenView } from "../components/common/SplashScreenView";
 import { AuthProvider, useAuth } from "../context/AuthContext";
+import { configureForegroundNotificationHandler } from "../services/localNotificationService";
 
 // Tahan native splash screen agar tidak tertutup sebelum custom splash siap (Hanya native Android & iOS)
 if (Platform.OS !== "web") {
   SplashScreen.preventAutoHideAsync().catch(() => {});
 }
+
+// RUBRIK Modul 6 (Naufal): Konfigurasi Foreground Notification Handler satu kali di tingkat aplikasi (di luar komponen React)
+configureForegroundNotificationHandler();
 
 // Flag tingkat modul: menandakan apakah splash screen cold start sudah pernah selesai
 let isColdStartSplashFinished = false;
@@ -111,6 +115,10 @@ function RootNavigation() {
         <Stack.Screen
           name="emergency-sos"
           options={{ title: "Emergency SOS (Simulasi)" }}
+        />
+        <Stack.Screen
+          name="health-reminder"
+          options={{ title: "Pengingat Kesehatan" }}
         />
 
         {/* Fitur Family Management (Modul 2) */}
