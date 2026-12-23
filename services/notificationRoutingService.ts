@@ -23,6 +23,7 @@ export type AllowedNotificationRoute =
   | '/family'
   | `/family/${string}`
   | '/health-reminder'
+  | '/notification-settings'
   | '/push-notifications'
   | '/hospital-finder'
   | '/emergency-sos'
@@ -88,6 +89,7 @@ const ALLOWED_STATIC_USER_ROUTES: Readonly<
   'medical-records': '/medical-records',
   family: '/family',
   'health-reminder': '/health-reminder',
+  'notification-settings': '/notification-settings',
   'push-notifications': '/push-notifications',
   'hospital-finder': '/hospital-finder',
   'emergency-sos': '/emergency-sos',

@@ -1,5 +1,131 @@
+import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 import { supabase } from '../lib/supabase';
 import { FamilyMember } from '../types';
+
+const MONITORED_MEMBER_STORAGE_PREFIX = 'carefam_monitored_member_v1_';
+const MONITORED_NONE_SENTINEL = '__NONE__';
+
+const monitoredMemberListeners = new Set<() => void>();
+
+export function subscribeMonitoredFamilyMember(listener: () => void): () => void {
+  monitoredMemberListeners.add(listener);
+  return () => {
+    monitoredMemberListeners.delete(listener);
+  };
+}
+
+function notifyMonitoredMemberSubscribers(): void {
+  monitoredMemberListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Abaikan error listener individual
+    }
+  });
+}
+
+function getMonitoredCacheKey(userId: string): string {
+  const cleaned = userId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36) || 'default';
+  return `${MONITORED_MEMBER_STORAGE_PREFIX}${cleaned}`;
+}
+
+async function readMonitoredStorage(key: string): Promise<string | null> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof window === 'undefined' || !window.localStorage) return null;
+      return window.localStorage.getItem(key);
+    }
+    return await SecureStore.getItemAsync(key);
+  } catch {
+    return null;
+  }
+}
+
+async function writeMonitoredStorage(key: string, value: string): Promise<void> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(key, value);
+      }
+      return;
+    }
+    await SecureStore.setItemAsync(key, value);
+  } catch {
+    // Abaikan kegagalan cache lokal
+  }
+}
+
+/**
+ * Memuat ID anggota keluarga yang sedang dipantau untuk akun pengguna aktif.
+ * - Mengembalikan `null` jika pengguna secara eksplisit menonaktifkan pemantauan
+ *   (TIDAK otomatis memilih anggota lain).
+ * - Mengembalikan `undefined` hanya jika belum pernah ada preferensi tersimpan.
+ */
+export async function loadMonitoredFamilyMemberId(
+  userId: string
+): Promise<string | null | undefined> {
+  if (!userId.trim()) return null;
+
+  try {
+    const { data, error } = await supabase
+      .from('user_notification_preferences')
+      .select('monitored_family_member_id')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (!error && data && 'monitored_family_member_id' in data) {
+      const dbId = (data as { monitored_family_member_id?: string | null })
+        .monitored_family_member_id ?? null;
+      await writeMonitoredStorage(
+        getMonitoredCacheKey(userId),
+        dbId ?? MONITORED_NONE_SENTINEL
+      );
+      return dbId;
+    }
+  } catch {
+    // Fallback ke cache lokal bila kolom migrasi 10 belum diterapkan
+  }
+
+  const cached = await readMonitoredStorage(getMonitoredCacheKey(userId));
+  if (cached === null) return undefined;
+  if (cached === MONITORED_NONE_SENTINEL) return null;
+  return cached;
+}
+
+/**
+ * Menyimpan atau menonaktifkan (`memberId = null`) profil anggota keluarga yang dipantau.
+ * Menonaktifkan pemantauan TIDAK menghapus anggota keluarga, rekam medis, atau pengingat.
+ */
+export async function saveMonitoredFamilyMemberId(
+  userId: string,
+  memberId: string | null
+): Promise<string | null> {
+  const normalized = memberId && memberId.trim() ? memberId.trim() : null;
+
+  if (userId.trim()) {
+    await writeMonitoredStorage(
+      getMonitoredCacheKey(userId),
+      normalized ?? MONITORED_NONE_SENTINEL
+    );
+
+    try {
+      await supabase.from('user_notification_preferences').upsert(
+        {
+          user_id: userId,
+          monitored_family_member_id: normalized,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      );
+    } catch {
+      // Cache lokal tetap menyimpan status bila kolom migrasi 10 belum tersedia
+    }
+  }
+
+  notifyMonitoredMemberSubscribers();
+  return normalized;
+}
 
 export interface DbFamilyMember {
   id: string;
@@ -20,6 +146,8 @@ export interface UserDashboardData {
   email: string;
   callsign: string;
   fullName: string;
+  phoneNumber?: string | null;
+  avatarUrl?: string | null;
   memberCount: number;
   isLoading: boolean;
 }
@@ -46,7 +174,7 @@ export async function getUserDashboardData(): Promise<UserDashboardData> {
     // Ambil data profil dari public.profiles
     const { data: profile } = await supabase
       .from('profiles')
-      .select('callsign, full_name')
+      .select('callsign, full_name, phone_number, avatar_url')
       .eq('id', user.id)
       .maybeSingle();
 
@@ -63,11 +191,23 @@ export async function getUserDashboardData(): Promise<UserDashboardData> {
       profile?.full_name ||
       user.user_metadata?.full_name ||
       callsign;
+    const phoneNumber =
+      profile?.phone_number ||
+      (typeof user.user_metadata?.phone_number === 'string'
+        ? user.user_metadata.phone_number
+        : null);
+    const avatarUrl =
+      profile?.avatar_url ||
+      (typeof user.user_metadata?.avatar_url === 'string'
+        ? user.user_metadata.avatar_url
+        : null);
 
     return {
       email: user.email || 'user@carefam.test',
       callsign,
       fullName,
+      phoneNumber,
+      avatarUrl,
       memberCount: count ?? 0,
       isLoading: false,
     };
@@ -104,6 +244,8 @@ export async function getFamilyMembers(): Promise<FamilyMember[]> {
 
     return data.map((item: DbFamilyMember) => ({
       id: item.id,
+      familyId: item.family_id,
+      userId: item.user_id,
       name: item.name,
       birthDate: item.birth_date,
       relationship: item.relationship,
@@ -135,6 +277,8 @@ export async function getFamilyMemberDetail(id: string): Promise<FamilyMember | 
 
     return {
       id: data.id,
+      familyId: data.family_id,
+      userId: data.user_id,
       name: data.name,
       birthDate: data.birth_date,
       relationship: data.relationship,

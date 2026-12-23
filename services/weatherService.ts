@@ -48,7 +48,24 @@ export function mapOpenMeteoToWeatherData(raw: OpenMeteoResponse): WeatherData {
  * @returns Promise<WeatherData> Objek data cuaca aktual
  */
 export async function fetchCurrentWeather(): Promise<WeatherData> {
-  const response = await fetch(MALANG_WEATHER_API_URL);
+  return fetchWeatherFromUrl(MALANG_WEATHER_API_URL);
+}
+
+/**
+ * Mengambil data cuaca aktual berdasarkan koordinat perangkat dari Open-Meteo API.
+ */
+export async function fetchWeatherByCoordinates(
+  latitude: number,
+  longitude: number
+): Promise<WeatherData> {
+  const lat = latitude.toFixed(4);
+  const lon = longitude.toFixed(4);
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code`;
+  return fetchWeatherFromUrl(url);
+}
+
+async function fetchWeatherFromUrl(url: string): Promise<WeatherData> {
+  const response = await fetch(url);
 
   // fetch() tidak otomatis reject untuk HTTP 4xx/5xx, harus divalidasi manual
   if (!response.ok) {

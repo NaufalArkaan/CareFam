@@ -8,11 +8,15 @@ import {
 } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { SplashScreenView } from "../components/common/SplashScreenView";
+import { FloatingBottomNav } from "../components/navigation/FloatingBottomNav";
 import { AuthProvider, useAuth } from "../context/AuthContext";
-import { configureForegroundNotificationHandler } from "../services/localNotificationService";
+import {
+  clearUserScopedLocalNotificationsAsync,
+  configureForegroundNotificationHandler,
+} from "../services/localNotificationService";
 import {
   extractNotificationResponseData,
   routeToNotificationDestination,
@@ -61,6 +65,20 @@ function RootNavigation() {
   // Antrean respons notifikasi yang menunggu router & status auth siap
   const [pendingNotification, setPendingNotification] =
     useState<PendingNotificationTap | null>(null);
+  const previousUserIdRef = useRef<string | null>(null);
+
+  // Isolasi & pembersihan notifikasi lokal milik akun sebelumnya saat logout / berganti akun
+  useEffect(() => {
+    if (isLoading) return;
+    const currentUserId = session && user ? user.id : null;
+    const prevUserId = previousUserIdRef.current;
+
+    if (prevUserId && prevUserId !== currentUserId) {
+      void clearUserScopedLocalNotificationsAsync(prevUserId);
+    }
+
+    previousUserIdRef.current = currentUserId;
+  }, [isLoading, session, user]);
 
   // Sembunyikan native splash screen begitu JS engine siap (Hanya native Android & iOS)
   useEffect(() => {
@@ -240,6 +258,13 @@ function RootNavigation() {
     }
   }, [session, user, isLoading, segments, router]);
 
+  const isAuthenticatedUser = Boolean(
+    session &&
+      user &&
+      user.email !== "admin@carefam.test" &&
+      user.user_metadata?.role !== "admin"
+  );
+
   return (
     <View style={styles.rootContainer}>
       {/* Status Bar cross-platform: ikon gelap pada latar belakang putih */}
@@ -256,6 +281,7 @@ function RootNavigation() {
         <Stack.Screen name="index" options={{ title: "CareFam" }} />
         <Stack.Screen name="login" options={{ title: "Masuk" }} />
         <Stack.Screen name="dashboard" options={{ title: "Dashboard" }} />
+        <Stack.Screen name="profile" options={{ title: "Profil" }} />
         <Stack.Screen
           name="hospital-finder"
           options={{ title: "Hospital Finder" }}
@@ -267,6 +293,10 @@ function RootNavigation() {
         <Stack.Screen
           name="health-reminder"
           options={{ title: "Pengingat Kesehatan" }}
+        />
+        <Stack.Screen
+          name="notification-settings"
+          options={{ title: "Pengaturan Notifikasi" }}
         />
         <Stack.Screen
           name="push-notifications"
@@ -295,6 +325,9 @@ function RootNavigation() {
           options={{ title: "User Management" }}
         />
       </Stack>
+
+      {/* Floating Bottom Navigation (hanya tampil pada 4 tab utama user) */}
+      {isAuthenticatedUser && !isSplashMounted ? <FloatingBottomNav /> : null}
 
       {/* Overlay Splash Screen CareFam: HANYA Cold Start Pertama Kali */}
       {isSplashMounted ? (

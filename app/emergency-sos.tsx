@@ -1,43 +1,61 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
+import * as Location from 'expo-location';
+import { useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  Animated,
+  Easing,
+  Linking,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
+  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { useRouter } from 'expo-router';
-import * as Location from 'expo-location';
-import { Ionicons } from '@expo/vector-icons';
-import { Header } from '../components/common/Header';
-import { colors } from '../constants/theme';
-import {
-  DEMO_AMBULANCE_SERVICES,
-  DemoAmbulanceService,
-} from '../data/sosDemo';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useAuth } from '../context/AuthContext';
 import {
   getPermissionStatusLabel,
   useCurrentLocation,
 } from '../hooks/useCurrentLocation';
 import { getFamilyMembers } from '../services/familyService';
+import { getHospitals } from '../services/hospitalService';
 import {
-  createUserSOSSimulation,
+  getLinkedFamilyMemberContacts,
+  LinkedFamilyContact,
+} from '../services/profileService';
+import {
+  acknowledgeFamilySOS,
+  clearOwnCompletedSOSHistory,
+  createUserSOSEvent,
+  DEFAULT_USER_SOS_SETTINGS,
+  endOwnSOSEvent,
   getSOSSimulationStatusLabel,
   getUserSOSSimulations,
+  getVerifiedFamilySosRecipientStatuses,
+  hideOwnSOSHistory,
+  HOSPITAL_SIMULATION_PHONE_PLACEHOLDER,
+  loadUserSosSettings,
   maskContactNumber,
-  parseSOSSimulationMeta,
+  sanitizeDialableFamilyPhone,
+  saveUserSosSettings,
 } from '../services/sosService';
 import { sosUserColors, styles } from '../styles/userSOS.styles';
-import { FamilyMember } from '../types';
-import {
-  CreateSOSSimulationResult,
-  SOSChannel,
+import type { FamilyMember } from '../types';
+import type {
+  FamilySosRecipientStatus,
+  Hospital,
   SOSEmergencyType,
   SOSRequest,
   SOSStatus,
+  UserSosSettings,
 } from '../types/admin';
 import {
   cancelSosVibration,
@@ -48,10 +66,12 @@ import {
   triggerSosAlertHaptic,
   triggerSosConfirmHaptic,
   triggerSosSuccessHaptic,
-  triggerWarningHaptic,
 } from '../utils/haptics';
 
-const EMERGENCY_CATEGORY_OPTIONS: ReadonlyArray<{
+const HOLD_DURATION_MS = 3000;
+const HOLD_TICK_MS = 100;
+
+const EMERGENCY_CATEGORIES: ReadonlyArray<{
   key: SOSEmergencyType;
   label: string;
 }> = [
@@ -61,23 +81,6 @@ const EMERGENCY_CATEGORY_OPTIONS: ReadonlyArray<{
   { key: 'kecelakaan', label: 'Kecelakaan' },
   { key: 'lainnya', label: 'Lainnya' },
 ];
-
-function getStatusPillStyle(status: SOSStatus): {
-  bg: string;
-  border: string;
-  text: string;
-} {
-  switch (status) {
-    case 'active':
-      return { bg: '#FEE2E2', border: '#FCA5A5', text: '#B91C1C' };
-    case 'responding':
-      return { bg: '#FEF3C7', border: '#FDE68A', text: '#B45309' };
-    case 'resolved':
-      return { bg: '#ECFDF5', border: '#A7F3D0', text: '#065F46' };
-    case 'cancelled':
-      return { bg: '#F3F4F6', border: '#D1D5DB', text: '#4B5563' };
-  }
-}
 
 function formatDateTime(dateStr: string): string {
   try {
@@ -93,10 +96,29 @@ function formatDateTime(dateStr: string): string {
   }
 }
 
+function getStatusPillColors(status: SOSStatus): {
+  bg: string;
+  text: string;
+} {
+  switch (status) {
+    case 'active':
+      return { bg: '#FEE2E2', text: '#B91C1C' };
+    case 'responding':
+      return { bg: '#FEF3C7', text: '#B45309' };
+    case 'resolved':
+      return { bg: '#EAF6EE', text: '#15803D' };
+    case 'cancelled':
+      return { bg: '#F1F5F9', text: '#475569' };
+  }
+}
+
 export default function UserEmergencySOSScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { user } = useAuth();
+  const activeUserId = user?.id ?? '';
 
-  // Library Device Access #1 (Modul): expo-location (foreground only via custom hook Naufal)
+  // Foreground-only GPS via existing hook (tidak pernah meminta background location)
   const {
     location,
     permissionStatus,
@@ -105,92 +127,676 @@ export default function UserEmergencySOSScreen() {
     fetchCurrentLocation,
   } = useCurrentLocation();
 
-  // State alur konfirmasi SOS & opsi lokasi
-  const [isConfirmModalVisible, setIsConfirmModalVisible] = useState(false);
-  const [isSosConfirmed, setIsSosConfirmed] = useState(false);
-  const [useLocationForDemo, setUseLocationForDemo] = useState(false);
-
-  // State jalur bantuan & pilihan target
-  const [selectedChannel, setSelectedChannel] =
-    useState<SOSChannel>('family_contact');
-  const [selectedFamilyId, setSelectedFamilyId] = useState<string>('');
-  const [selectedAmbulanceId, setSelectedAmbulanceId] = useState<string>(
-    DEMO_AMBULANCE_SERVICES[0].id
-  );
-  const [emergencyType, setEmergencyType] = useState<SOSEmergencyType>('medis');
-  const [simulationNotes, setSimulationNotes] = useState<string>('');
-
-  // State data anggota keluarga aktual dari CareFam
+  // Data utama dari Supabase
   const [familyMembers, setFamilyMembers] = useState<FamilyMember[]>([]);
-  const [isFamilyLoading, setIsFamilyLoading] = useState<boolean>(true);
-  const [familyError, setFamilyError] = useState<string | null>(null);
-
-  // State riwayat simulasi SOS milik User (sinkron dengan status Admin)
+  const [linkedContacts, setLinkedContacts] = useState<
+    Record<string, LinkedFamilyContact>
+  >({});
+  const [recipientStatuses, setRecipientStatuses] = useState<
+    Record<string, FamilySosRecipientStatus>
+  >({});
+  const [hospitals, setHospitals] = useState<Hospital[]>([]);
+  const [sosSettings, setSosSettings] = useState<UserSosSettings>(
+    DEFAULT_USER_SOS_SETTINGS
+  );
   const [historyRecords, setHistoryRecords] = useState<SOSRequest[]>([]);
-  const [isHistoryLoading, setIsHistoryLoading] = useState<boolean>(true);
-  const [historyError, setHistoryError] = useState<string | null>(null);
+
+  const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
-
-  // State submit & hasil simulasi
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [simulationResult, setSimulationResult] =
-    useState<CreateSOSSimulationResult | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'info' | 'error';
+    text: string;
+  } | null>(null);
 
-  const loadFamilyData = useCallback(async () => {
-    setIsFamilyLoading(true);
-    setFamilyError(null);
-    try {
-      const members = await getFamilyMembers();
-      setFamilyMembers(members);
-      if (members.length > 0) {
-        const firstWithContact =
-          members.find((m) => Boolean(m.emergencyContact?.trim())) ??
-          members[0];
-        setSelectedFamilyId((prev) =>
-          members.some((m) => m.id === prev) ? prev : firstWithContact.id
+  // Mekanisme tahan tombol SOS 3 detik
+  const [isHolding, setIsHolding] = useState<boolean>(false);
+  const [holdElapsedMs, setHoldElapsedMs] = useState<number>(0);
+  const holdTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const holdStartRef = useRef<number>(0);
+
+  // Animasi pulse lembut tombol SOS
+  const pulseAnim = useRef(new Animated.Value(0)).current;
+
+  // Bottom Sheets
+  const [isConfirmVisible, setIsConfirmVisible] = useState<boolean>(false);
+  const [isStopConfirmVisible, setIsStopConfirmVisible] =
+    useState<boolean>(false);
+  const [isSettingsSheetVisible, setIsSettingsSheetVisible] =
+    useState<boolean>(false);
+  const [isFamilySheetVisible, setIsFamilySheetVisible] =
+    useState<boolean>(false);
+  const [isHospitalSheetVisible, setIsHospitalSheetVisible] =
+    useState<boolean>(false);
+  const [isGpsSheetVisible, setIsGpsSheetVisible] = useState<boolean>(false);
+  const [isHistorySheetVisible, setIsHistorySheetVisible] =
+    useState<boolean>(false);
+  const [detailRecord, setDetailRecord] = useState<SOSRequest | null>(null);
+
+  // State pengelolaan riwayat SOS (menu titik tiga & multi-pilih)
+  const [isHistoryMenuOpen, setIsHistoryMenuOpen] = useState<boolean>(false);
+  const [isHistorySelectMode, setIsHistorySelectMode] =
+    useState<boolean>(false);
+  const [selectedHistoryIds, setSelectedHistoryIds] = useState<string[]>([]);
+  const [isManagingHistory, setIsManagingHistory] = useState<boolean>(false);
+
+  // Form Konfirmasi Aktivasi SOS
+  const [emergencyType, setEmergencyType] =
+    useState<SOSEmergencyType>('medis');
+  const [sosNotes, setSosNotes] = useState<string>('');
+  const [includeGps, setIncludeGps] = useState<boolean>(true);
+  const [hospitalSearch, setHospitalSearch] = useState<string>('');
+
+  // Animasi pulse lembut
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulseAnim, {
+          toValue: 1,
+          duration: 1450,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: Platform.OS !== 'web',
+        }),
+        Animated.timing(pulseAnim, {
+          toValue: 0,
+          duration: 1450,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: Platform.OS !== 'web',
+        }),
+      ])
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+    };
+  }, [pulseAnim]);
+
+  const clearHoldTimer = useCallback(() => {
+    if (holdTimerRef.current) {
+      clearInterval(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  }, []);
+
+  const loadAllData = useCallback(
+    async (refresh = false) => {
+      if (refresh) setIsRefreshing(true);
+      else setIsLoading(true);
+
+      try {
+        const [members, hospitalRes, historyRes, savedSettings, linkedMap] =
+          await Promise.all([
+            getFamilyMembers(),
+            getHospitals({ page: 1, pageSize: 40 }),
+            getUserSOSSimulations(),
+            activeUserId
+              ? loadUserSosSettings(activeUserId)
+              : Promise.resolve({ ...DEFAULT_USER_SOS_SETTINGS }),
+            activeUserId
+              ? getLinkedFamilyMemberContacts()
+              : Promise.resolve({} as Record<string, LinkedFamilyContact>),
+          ]);
+
+        setFamilyMembers(members);
+        setLinkedContacts(linkedMap);
+        const activeHospitals = hospitalRes.hospitals.filter(
+          (h) => h.is_active
         );
-      } else {
-        setSelectedFamilyId('');
+        setHospitals(activeHospitals);
+        setHistoryRecords(historyRes.records);
+
+        const statuses = activeUserId
+          ? await getVerifiedFamilySosRecipientStatuses(members, activeUserId)
+          : {};
+        setRecipientStatuses(statuses);
+
+        let resolvedPrimaryId = savedSettings.primaryContactMemberId;
+        if (
+          !resolvedPrimaryId ||
+          !members.some((m) => m.id === resolvedPrimaryId)
+        ) {
+          const firstWithPhone =
+            members.find((m) => Boolean(m.emergencyContact?.trim())) ??
+            members[0] ??
+            null;
+          resolvedPrimaryId = firstWithPhone ? firstWithPhone.id : null;
+        }
+
+        let resolvedHospitalId = savedSettings.selectedHospitalId;
+        if (
+          !resolvedHospitalId ||
+          !activeHospitals.some((h) => h.id === resolvedHospitalId)
+        ) {
+          resolvedHospitalId = activeHospitals[0]?.id ?? null;
+        }
+
+        setSosSettings({
+          ...savedSettings,
+          primaryContactMemberId: resolvedPrimaryId,
+          recipientMemberIds: savedSettings.recipientMemberIds.filter((id) =>
+            members.some((m) => m.id === id)
+          ),
+          selectedHospitalId: resolvedHospitalId,
+        });
+      } catch (err: unknown) {
+        setFeedback({
+          type: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Gagal memuat data Emergency SOS.',
+        });
+      } finally {
+        setIsLoading(false);
+        setIsRefreshing(false);
       }
-    } catch (err: unknown) {
-      setFamilyError(
-        err instanceof Error
-          ? err.message
-          : 'Gagal memuat data anggota keluarga dari CareFam.'
-      );
-    } finally {
-      setIsFamilyLoading(false);
-    }
-  }, []);
-
-  const loadHistory = useCallback(async (refresh = false) => {
-    if (refresh) setIsRefreshing(true);
-    else setIsHistoryLoading(true);
-    setHistoryError(null);
-
-    try {
-      const result = await getUserSOSSimulations();
-      setHistoryRecords(result.records);
-    } catch (err: unknown) {
-      setHistoryError(
-        err instanceof Error
-          ? err.message
-          : 'Gagal memuat riwayat simulasi SOS.'
-      );
-    } finally {
-      setIsHistoryLoading(false);
-      setIsRefreshing(false);
-    }
-  }, []);
+    },
+    [activeUserId]
+  );
 
   useEffect(() => {
-    void loadFamilyData();
-    void loadHistory();
+    void loadAllData();
     return () => {
+      clearHoldTimer();
       cancelSosVibration();
     };
-  }, [loadFamilyData, loadHistory]);
+  }, [loadAllData, clearHoldTimer]);
+
+  const persistSettings = async (next: UserSosSettings) => {
+    setSosSettings(next);
+    if (activeUserId) {
+      await saveUserSosSettings(activeUserId, next);
+    }
+  };
+
+  const primaryMember = useMemo(
+    () =>
+      familyMembers.find((m) => m.id === sosSettings.primaryContactMemberId) ??
+      null,
+    [familyMembers, sosSettings.primaryContactMemberId]
+  );
+
+  const selectedHospital = useMemo(
+    () =>
+      hospitals.find((h) => h.id === sosSettings.selectedHospitalId) ?? null,
+    [hospitals, sosSettings.selectedHospitalId]
+  );
+
+  const verifiedEligibleRecipients = useMemo(
+    () =>
+      sosSettings.recipientMemberIds.filter(
+        (id) => recipientStatuses[id]?.isEligibleForPush
+      ),
+    [sosSettings.recipientMemberIds, recipientStatuses]
+  );
+
+  // Kejadian aktif/direspons dari riwayat Supabase (TIDAK pernah diselesaikan otomatis)
+  const activeEvents = useMemo(
+    () =>
+      historyRecords.filter(
+        (r) => r.status === 'active' || r.status === 'responding'
+      ),
+    [historyRecords]
+  );
+  const ownActiveEvent = useMemo(
+    () =>
+      activeEvents.find((r) => r.user_id === activeUserId) ?? null,
+    [activeEvents, activeUserId]
+  );
+  const latestActiveEvent = ownActiveEvent ?? activeEvents[0] ?? null;
+
+  const deletableOwnHistory = useMemo(
+    () =>
+      historyRecords.filter(
+        (r) =>
+          r.user_id === activeUserId &&
+          (r.status === 'resolved' || r.status === 'cancelled')
+      ),
+    [historyRecords, activeUserId]
+  );
+
+  const filteredHospitals = useMemo(() => {
+    const q = hospitalSearch.trim().toLowerCase();
+    if (!q) return hospitals;
+    return hospitals.filter(
+      (h) =>
+        h.name.toLowerCase().includes(q) ||
+        h.address.toLowerCase().includes(q) ||
+        (h.city && h.city.toLowerCase().includes(q)) ||
+        h.facility_type.toLowerCase().includes(q)
+    );
+  }, [hospitals, hospitalSearch]);
+
+  // ===== HANDLER TOMBOL UTAMA DINAMIS (SOS <-> STOP / AKHIRI SOS) =====
+  const handleMainButtonPressIn = () => {
+    if (isSubmitting) return;
+
+    // Jika SOS milik pengguna sedang aktif -> tidak boleh membuat kejadian baru; buka dialog Akhiri SOS
+    if (ownActiveEvent) {
+      return;
+    }
+
+    void triggerLightImpact();
+    setIsHolding(true);
+    setHoldElapsedMs(0);
+    holdStartRef.current = Date.now();
+    clearHoldTimer();
+
+    holdTimerRef.current = setInterval(() => {
+      const elapsed = Date.now() - holdStartRef.current;
+      if (elapsed >= HOLD_DURATION_MS) {
+        clearHoldTimer();
+        setHoldElapsedMs(HOLD_DURATION_MS);
+        setIsHolding(false);
+        void triggerSosAlertHaptic();
+        setIsConfirmVisible(true);
+      } else {
+        setHoldElapsedMs(elapsed);
+      }
+    }, HOLD_TICK_MS);
+  };
+
+  const handleMainButtonPressOut = () => {
+    if (ownActiveEvent) return;
+    if (!isHolding) return;
+    clearHoldTimer();
+    const elapsed = Date.now() - holdStartRef.current;
+    setIsHolding(false);
+    setHoldElapsedMs(0);
+
+    if (elapsed < HOLD_DURATION_MS) {
+      setFeedback({
+        type: 'info',
+        text: 'Tahan tombol SOS selama 3 detik untuk membuka konfirmasi.',
+      });
+    }
+  };
+
+  const handleMainButtonPress = () => {
+    if (isSubmitting) return;
+    if (ownActiveEvent) {
+      void triggerMediumImpact();
+      setIsStopConfirmVisible(true);
+    }
+  };
+
+  const getMemberEffectiveContact = useCallback(
+    (member: FamilyMember | null): { phone: string | null; source: 'emergency' | 'linked_profile' | 'none' } => {
+      if (!member) return { phone: null, source: 'none' };
+      if (member.emergencyContact?.trim()) {
+        return { phone: member.emergencyContact.trim(), source: 'emergency' };
+      }
+      const linked = linkedContacts[member.id];
+      if (linked?.profilePhoneNumber) {
+        return { phone: linked.profilePhoneNumber, source: 'linked_profile' };
+      }
+      return { phone: null, source: 'none' };
+    },
+    [linkedContacts]
+  );
+
+  // ===== DIALER KONTAK KELUARGA (HANYA NOMOR KELUARGA VALID & NON-TEST MODE) =====
+  const handleCallPrimaryFamily = async () => {
+    if (sosSettings.isTestMode) {
+      setFeedback({
+        type: 'info',
+        text: 'Mode Pengujian aktif. Nonaktifkan di ikon pengaturan untuk membuka dialer keluarga.',
+      });
+      return;
+    }
+
+    if (!primaryMember) {
+      setIsFamilySheetVisible(true);
+      return;
+    }
+
+    const effectiveContact = getMemberEffectiveContact(primaryMember);
+    const dialable = sanitizeDialableFamilyPhone(effectiveContact.phone);
+    if (!dialable) {
+      setFeedback({
+        type: 'error',
+        text: `Nomor kontak darurat "${primaryMember.name}" belum valid.`,
+      });
+      return;
+    }
+
+    const telUrl = `tel:${dialable}`;
+    try {
+      const supported = await Linking.canOpenURL(telUrl);
+      if (!supported) {
+        setFeedback({
+          type: 'error',
+          text: 'Perangkat tidak mendukung pembukaan dialer telepon.',
+        });
+        return;
+      }
+      await Linking.openURL(telUrl);
+    } catch {
+      setFeedback({
+        type: 'error',
+        text: 'Gagal membuka dialer untuk kontak keluarga.',
+      });
+    }
+  };
+
+  // ===== AKTIVASI KEJADIAN SOS SETELAH KONFIRMASI =====
+  const handleConfirmActivateSos = async () => {
+    if (ownActiveEvent) {
+      setIsConfirmVisible(false);
+      setIsStopConfirmVisible(true);
+      setFeedback({
+        type: 'info',
+        text: 'Masih terdapat kejadian SOS aktif milik Anda. Akhiri kejadian aktif terlebih dahulu.',
+      });
+      return;
+    }
+
+    void triggerSosConfirmHaptic();
+    setIsSubmitting(true);
+    setFeedback(null);
+
+    try {
+      let resolvedLat: number | null = null;
+      let resolvedLng: number | null = null;
+      let resolvedAcc: number | null = null;
+      let usedGps = false;
+
+      if (includeGps) {
+        if (
+          permissionStatus === Location.PermissionStatus.GRANTED &&
+          location
+        ) {
+          resolvedLat = location.coords.latitude;
+          resolvedLng = location.coords.longitude;
+          resolvedAcc = location.coords.accuracy ?? null;
+          usedGps = true;
+        } else {
+          try {
+            const perm = await Location.requestForegroundPermissionsAsync();
+            if (perm.status === Location.PermissionStatus.GRANTED) {
+              const pos = await Location.getCurrentPositionAsync({
+                accuracy: Location.Accuracy.Balanced,
+              });
+              resolvedLat = pos.coords.latitude;
+              resolvedLng = pos.coords.longitude;
+              resolvedAcc = pos.coords.accuracy ?? null;
+              usedGps = true;
+            }
+          } catch {
+            usedGps = false;
+          }
+        }
+      }
+
+      const result = await createUserSOSEvent({
+        primaryContactName: primaryMember ? primaryMember.name : null,
+        primaryContactRelation: primaryMember
+          ? primaryMember.relationship
+          : null,
+        recipientMemberIds: sosSettings.recipientMemberIds,
+        selectedHospitalId: selectedHospital ? selectedHospital.id : null,
+        selectedHospitalName: selectedHospital ? selectedHospital.name : null,
+        emergencyType,
+        userNotes: sosNotes.trim() || null,
+        latitude: resolvedLat,
+        longitude: resolvedLng,
+        locationAccuracy: resolvedAcc,
+        locationUsed: usedGps,
+        isTestMode: sosSettings.isTestMode,
+      });
+
+      setIsConfirmVisible(false);
+      setSosNotes('');
+      void triggerSosSuccessHaptic();
+      await loadAllData(true);
+
+      setFeedback({
+        type: 'info',
+        text: `${result.storageMessage} ${result.pushStatusMessage}`,
+      });
+
+      // Hanya tawarkan dialer ke kontak keluarga (TIDAK PERNAH ke rumah sakit & TIDAK saat Mode Pengujian)
+      if (!sosSettings.isTestMode && primaryMember) {
+        const effectivePhone = getMemberEffectiveContact(primaryMember).phone;
+        const dialable = sanitizeDialableFamilyPhone(effectivePhone);
+        if (dialable && Platform.OS !== 'web') {
+          Alert.alert(
+            'Hubungi Kontak Keluarga',
+            `Buka dialer untuk menghubungi ${primaryMember.name} (${maskContactNumber(effectivePhone)})?`,
+            [
+              { text: 'Nanti', style: 'cancel' },
+              {
+                text: 'Buka Dialer',
+                onPress: () => {
+                  void Linking.openURL(`tel:${dialable}`);
+                },
+              },
+            ]
+          );
+        }
+      }
+    } catch (err: unknown) {
+      void triggerErrorHaptic();
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengaktifkan Emergency SOS.',
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleResolveOrCancelSos = async (
+    record: SOSRequest,
+    nextStatus: 'resolved' | 'cancelled'
+  ) => {
+    void triggerMediumImpact();
+    setIsSubmitting(true);
+    try {
+      const result = await endOwnSOSEvent(record, nextStatus);
+      setIsStopConfirmVisible(false);
+      setDetailRecord(null);
+      await loadAllData(true);
+      void triggerSosSuccessHaptic();
+      setFeedback({
+        type: 'info',
+        text:
+          nextStatus === 'resolved'
+            ? `Kejadian SOS ditandai selesai. ${result.familyNoticeMessage}`
+            : `Kejadian SOS dibatalkan. ${result.familyNoticeMessage}`,
+      });
+    } catch (err: unknown) {
+      void triggerErrorHaptic();
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error ? err.message : 'Gagal memperbarui status SOS.',
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // ===== PENGELOLAAN RIWAYAT SOS (SOFT DELETE MILIK SENDIRI) =====
+  const resetHistorySelectionState = () => {
+    setIsHistoryMenuOpen(false);
+    setIsHistorySelectMode(false);
+    setSelectedHistoryIds([]);
+  };
+
+  const confirmAction = (
+    title: string,
+    message: string,
+    confirmLabel: string,
+    onConfirm: () => void
+  ) => {
+    if (Platform.OS === 'web') {
+      const ok =
+        typeof window !== 'undefined'
+          ? window.confirm(`${title}\n\n${message}`)
+          : true;
+      if (ok) onConfirm();
+      return;
+    }
+
+    Alert.alert(title, message, [
+      { text: 'Batal', style: 'cancel' },
+      { text: confirmLabel, style: 'destructive', onPress: onConfirm },
+    ]);
+  };
+
+  const executeHideRecords = async (records: readonly SOSRequest[]) => {
+    setIsManagingHistory(true);
+    try {
+      const { hiddenCount } = await hideOwnSOSHistory(records);
+      resetHistorySelectionState();
+      await loadAllData(true);
+      setFeedback({
+        type: 'info',
+        text: `${hiddenCount} riwayat SOS berhasil dihapus dari daftar Anda.`,
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error ? err.message : 'Gagal menghapus riwayat SOS.',
+      });
+    } finally {
+      setIsManagingHistory(false);
+    }
+  };
+
+  const handleDeleteSingleHistory = (item: SOSRequest) => {
+    if (item.status === 'active' || item.status === 'responding') {
+      setFeedback({
+        type: 'error',
+        text: 'Riwayat SOS yang masih aktif tidak dapat dihapus.',
+      });
+      return;
+    }
+
+    confirmAction(
+      'Hapus Riwayat SOS',
+      'Riwayat ini akan dihapus dari daftar Anda. Catatan pemantauan sistem tetap terjaga.',
+      'Hapus',
+      () => {
+        void executeHideRecords([item]);
+      }
+    );
+  };
+
+  const handleDeleteSelectedHistory = () => {
+    const selectedRecords = deletableOwnHistory.filter((item) =>
+      selectedHistoryIds.includes(item.id)
+    );
+    if (selectedRecords.length === 0) return;
+
+    confirmAction(
+      `Hapus ${selectedRecords.length} Riwayat Terpilih`,
+      'Riwayat yang dipilih akan dihapus dari daftar Anda. Kejadian aktif tidak terpengaruh.',
+      'Hapus Terpilih',
+      () => {
+        void executeHideRecords(selectedRecords);
+      }
+    );
+  };
+
+  const handleClearCompletedHistory = () => {
+    if (deletableOwnHistory.length === 0) return;
+    setIsHistoryMenuOpen(false);
+
+    confirmAction(
+      'Bersihkan Riwayat Selesai',
+      `Hapus ${deletableOwnHistory.length} riwayat SOS yang sudah selesai atau dibatalkan dari daftar Anda? Kejadian aktif tetap dipertahankan.`,
+      'Bersihkan',
+      () => {
+        void (async () => {
+          setIsManagingHistory(true);
+          try {
+            const { hiddenCount } =
+              await clearOwnCompletedSOSHistory(historyRecords);
+            resetHistorySelectionState();
+            await loadAllData(true);
+            setFeedback({
+              type: 'info',
+              text: `${hiddenCount} riwayat selesai berhasil dibersihkan dari daftar Anda.`,
+            });
+          } catch (err: unknown) {
+            setFeedback({
+              type: 'error',
+              text:
+                err instanceof Error
+                  ? err.message
+                  : 'Gagal membersihkan riwayat selesai.',
+            });
+          } finally {
+            setIsManagingHistory(false);
+          }
+        })();
+      }
+    );
+  };
+
+  const toggleHistorySelection = (id: string) => {
+    setSelectedHistoryIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleAcknowledgeSos = async (record: SOSRequest) => {
+    void triggerSelectionHaptic();
+    try {
+      const updated = await acknowledgeFamilySOS(
+        record.id,
+        'Menerima notifikasi SOS dan sedang memeriksa kondisi keluarga'
+      );
+      if (updated) {
+        setDetailRecord(updated);
+      }
+      await loadAllData(true);
+      setFeedback({
+        type: 'info',
+        text: 'Respons keluarga tercatat pada kejadian SOS.',
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mencatat respons keluarga.',
+      });
+    }
+  };
+
+  const toggleRecipientMember = (memberId: string) => {
+    const exists = sosSettings.recipientMemberIds.includes(memberId);
+    const nextRecipients = exists
+      ? sosSettings.recipientMemberIds.filter((id) => id !== memberId)
+      : [...sosSettings.recipientMemberIds, memberId];
+    void persistSettings({
+      ...sosSettings,
+      recipientMemberIds: nextRecipients,
+    });
+  };
+
+  const holdProgressRatio = Math.min(1, holdElapsedMs / HOLD_DURATION_MS);
+  const secondsLeft = Math.max(
+    1,
+    Math.ceil((HOLD_DURATION_MS - holdElapsedMs) / 1000)
+  );
+
+  const pulseScaleOuter = pulseAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.94, 1.07],
+  });
+  const pulseOpacityOuter = pulseAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.42, 0.12],
+  });
 
   const handleBack = () => {
     void triggerLightImpact();
@@ -201,915 +807,1720 @@ export default function UserEmergencySOSScreen() {
     }
   };
 
-  // Langkah 3 & 4: Tekan tombol SOS -> picu getaran tegas SOS & tampilkan konfirmasi wajib
-  const handlePressSosButton = () => {
-    void triggerSosAlertHaptic();
-    setSubmitError(null);
-    setIsConfirmModalVisible(true);
-  };
-
-  const handleConfirmSos = () => {
-    void triggerSosConfirmHaptic();
-    setIsConfirmModalVisible(false);
-    setIsSosConfirmed(true);
-  };
-
-  const handleResetSimulationFlow = () => {
-    cancelSosVibration();
-    void triggerLightImpact();
-    setIsSosConfirmed(false);
-    setUseLocationForDemo(false);
-    setSubmitError(null);
-    setSimulationNotes('');
-  };
-
-  // Langkah 5: Permintaan lokasi foreground secara sadar (opsional, ada alternatif simulasi tanpa lokasi)
-  const handleRequestLocationDemo = async () => {
-    void triggerLightImpact();
-    setUseLocationForDemo(true);
-    await fetchCurrentLocation();
-  };
-
-  const handleSkipLocationDemo = () => {
-    void triggerSelectionHaptic();
-    setUseLocationForDemo(false);
-  };
-
-  const membersWithEmergencyContact = familyMembers.filter((m) =>
-    Boolean(m.emergencyContact && m.emergencyContact.trim().length > 0)
+  const hasValidFamilyDial = Boolean(
+    primaryMember &&
+      sanitizeDialableFamilyPhone(
+        getMemberEffectiveContact(primaryMember).phone
+      )
   );
-  const selectedFamilyMember =
-    familyMembers.find((m) => m.id === selectedFamilyId) ?? null;
-  const selectedAmbulance: DemoAmbulanceService =
-    DEMO_AMBULANCE_SERVICES.find((a) => a.id === selectedAmbulanceId) ??
-    DEMO_AMBULANCE_SERVICES[0];
 
-  // Langkah 7 & 8: Jalankan simulasi di dalam aplikasi (TANPA telepon/SMS/komunikasi eksternal)
-  const handleRunSimulation = async () => {
-    setSubmitError(null);
-
-    if (selectedChannel === 'family_contact') {
-      if (!selectedFamilyMember) {
-        void triggerWarningHaptic();
-        setSubmitError(
-          'Pilih anggota keluarga yang tersedia terlebih dahulu untuk menjalankan simulasi pemberitahuan.'
-        );
-        return;
-      }
-      if (!selectedFamilyMember.emergencyContact?.trim()) {
-        void triggerWarningHaptic();
-        setSubmitError(
-          `Anggota keluarga "${selectedFamilyMember.name}" belum memiliki kontak darurat. Lengkapi data di menu Keluarga Saya terlebih dahulu.`
-        );
-        return;
-      }
-    }
-
-    void triggerMediumImpact();
-    setIsSubmitting(true);
-
-    try {
-      const canAttachLocation =
-        useLocationForDemo &&
-        permissionStatus === Location.PermissionStatus.GRANTED &&
-        location !== null;
-
-      const result = await createUserSOSSimulation({
-        channel: selectedChannel,
-        targetName:
-          selectedChannel === 'family_contact' && selectedFamilyMember
-            ? selectedFamilyMember.name
-            : selectedAmbulance.name,
-        targetRelationOrCode:
-          selectedChannel === 'family_contact' && selectedFamilyMember
-            ? selectedFamilyMember.relationship
-            : selectedAmbulance.demoCode,
-        emergencyType,
-        userNotes: simulationNotes.trim() || null,
-        latitude: canAttachLocation ? location.coords.latitude : null,
-        longitude: canAttachLocation ? location.coords.longitude : null,
-        locationAccuracy: canAttachLocation ? location.coords.accuracy : null,
-        locationUsed: canAttachLocation,
-      });
-
-      void triggerSosSuccessHaptic();
-      setSimulationResult(result);
-      setSimulationNotes('');
-      await loadHistory(true);
-    } catch (err: unknown) {
-      void triggerErrorHaptic();
-      setSubmitError(
-        err instanceof Error
-          ? err.message
-          : 'Terjadi kesalahan saat mencatat simulasi SOS.'
-      );
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const permissionLabel = getPermissionStatusLabel(permissionStatus);
-  const isLocationGranted =
-    permissionStatus === Location.PermissionStatus.GRANTED;
-  const isLocationDenied =
-    permissionStatus === Location.PermissionStatus.DENIED;
+  const locationOneLineText = isLocationLoading
+    ? 'Mengambil lokasi perangkat...'
+    : location
+      ? `Lokasi GPS siap (${location.coords.latitude.toFixed(4)}, ${location.coords.longitude.toFixed(4)})`
+      : `Lokasi GPS • ${getPermissionStatusLabel(permissionStatus)}`;
 
   return (
     <View style={styles.container}>
-      <Header
-        title="Emergency SOS"
-        subtitle="Mode Simulasi Bantuan Darurat CareFam"
-        backgroundColor={sosUserColors.dangerDark}
-      />
+      {/* Header Ringkas: Kembali, Judul + Status Mode, Ikon Pengaturan */}
+      <View style={styles.headerOuterShadow}>
+        <LinearGradient
+          colors={['#FEE2E2', '#FFF3F4', '#FFFFFF']}
+          locations={[0, 0.56, 1]}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[
+            styles.headerGradient,
+            { paddingTop: Math.max(insets.top + 10, 18) },
+          ]}
+        >
+          <View pointerEvents="none" style={styles.orbTopRight} />
+          <View pointerEvents="none" style={styles.orbBottomLeft} />
+
+          <View style={styles.headerRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Kembali"
+              onPress={handleBack}
+              style={styles.headerIconBtn}
+            >
+              <Ionicons
+                name="chevron-back"
+                size={20}
+                color={sosUserColors.primary}
+              />
+            </Pressable>
+
+            <View style={styles.headerCenter}>
+              <View style={styles.headerTitleRow}>
+                <Text style={styles.headerTitle}>Emergency SOS</Text>
+                <View
+                  style={[
+                    styles.headerModeChip,
+                    !sosSettings.isTestMode && styles.headerModeChipLive,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.headerModeChipText,
+                      !sosSettings.isTestMode && styles.headerModeChipTextLive,
+                    ]}
+                  >
+                    {sosSettings.isTestMode ? 'Mode Uji' : 'Siaga'}
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.headerSubtitle} numberOfLines={1}>
+                Keluarga terverifikasi • Rumah sakit simulasi
+              </Text>
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Pengaturan Emergency SOS"
+              onPress={() => {
+                void triggerLightImpact();
+                setIsSettingsSheetVisible(true);
+              }}
+              style={styles.headerIconBtn}
+            >
+              <Ionicons
+                name="settings-outline"
+                size={20}
+                color={sosUserColors.primary}
+              />
+            </Pressable>
+          </View>
+        </LinearGradient>
+      </View>
 
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: Math.max(insets.bottom + 28, 36) },
+        ]}
+        showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
             refreshing={isRefreshing}
             onRefresh={() => {
-              void loadFamilyData();
-              void loadHistory(true);
+              void loadAllData(true);
             }}
-            colors={[colors.primary]}
+            colors={[sosUserColors.danger]}
+            tintColor={sosUserColors.danger}
           />
         }
       >
-        {/* Bar Navigasi & Label Mode Simulasi */}
-        <View style={styles.navigationBar}>
+        {/* Indikator Ringkas Kejadian SOS Aktif Sebelumnya (Terpisah dari Konfigurasi Saat Ini) */}
+        {latestActiveEvent ? (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Kembali ke Dashboard"
-            style={styles.backButton}
-            onPress={handleBack}
+            accessibilityLabel="Buka detail kejadian SOS aktif"
+            onPress={() => {
+              void triggerLightImpact();
+              setDetailRecord(latestActiveEvent);
+            }}
+            style={styles.activeIndicatorPill}
           >
-            <Text style={styles.backButtonText}>← Kembali ke Dashboard</Text>
+            <View style={styles.activeIndicatorLeft}>
+              <View style={styles.activeIndicatorDot} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.activeIndicatorTitle} numberOfLines={1}>
+                  {activeEvents.length > 1
+                    ? `${activeEvents.length} Kejadian SOS Masih Aktif`
+                    : `Kejadian SOS ${getSOSSimulationStatusLabel(latestActiveEvent.status)}`}
+                </Text>
+                <Text style={styles.activeIndicatorSub} numberOfLines={1}>
+                  Riwayat {formatDateTime(latestActiveEvent.created_at)} •{' '}
+                  {latestActiveEvent.primary_contact_name ||
+                    latestActiveEvent.family_member_name ||
+                    latestActiveEvent.caller_name}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.activeIndicatorAction}>
+              <Text style={styles.activeIndicatorActionText}>Kelola</Text>
+              <Ionicons
+                name="chevron-forward"
+                size={13}
+                color={sosUserColors.dangerDark}
+              />
+            </View>
           </Pressable>
+        ) : null}
 
-          <View style={styles.simModePill}>
-            <Text style={styles.simModePillText}>MODE SIMULASI DEMO</Text>
-          </View>
-        </View>
+        {/* FOKUS UTAMA: SATU TOMBOL DINAMIS (SOS <-> STOP / AKHIRI SOS) */}
+        <View style={styles.sosFocusStage}>
+          <View style={styles.sosButtonStage}>
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.pulseRingOuter,
+                ownActiveEvent && styles.pulseRingOuterActive,
+                {
+                  transform: [{ scale: pulseScaleOuter }],
+                  opacity: pulseOpacityOuter,
+                },
+              ]}
+            />
+            <View
+              pointerEvents="none"
+              style={[
+                styles.pulseRingInner,
+                ownActiveEvent && styles.pulseRingInnerActive,
+              ]}
+            />
 
-        {/* Peringatan Wajib di Bagian Atas */}
-        <View style={styles.warningBanner}>
-          <Ionicons
-            name="warning"
-            size={22}
-            color={sosUserColors.warningText}
-          />
-          <View style={{ flex: 1 }}>
-            <Text style={styles.warningBannerTitle}>
-              Peringatan Mode Simulasi Pembelajaran
-            </Text>
-            <Text style={styles.warningBannerText}>
-              Fitur ini hanya untuk simulasi pembelajaran. Tidak menghubungi
-              keluarga, ambulans, atau layanan darurat sungguhan.
-            </Text>
-          </View>
-        </View>
-
-        {/* Langkah 1: Tombol SOS Utama dengan Konfirmasi */}
-        <View style={styles.sosHeroCard}>
-          <Text style={styles.sosHeroTitle}>
-            {isSosConfirmed
-              ? 'Alur Simulasi SOS Aktif'
-              : 'Tombol Simulasi Emergency SOS'}
-          </Text>
-          <Text style={styles.sosHeroSubtitle}>
-            {isSosConfirmed
-              ? 'Konfirmasi diterima. Atur opsi lokasi (opsional) lalu pilih jalur Kontak Keluarga atau Cari Ambulans di bawah.'
-              : 'Tekan tombol di bawah untuk memulai alur simulasi. Aplikasi akan menampilkan dialog konfirmasi sebelum melanjutkan.'}
-          </Text>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Mulai simulasi Emergency SOS"
-            style={({ pressed }) => [
-              styles.sosBigButton,
-              isSosConfirmed && styles.sosBigButtonConfirmed,
-              { opacity: pressed ? 0.88 : 1.0 },
-            ]}
-            onPress={handlePressSosButton}
-          >
-            <Text style={styles.sosBigButtonText}>
-              {isSosConfirmed ? 'AKTIF' : 'SOS'}
-            </Text>
-            <Text style={styles.sosBigButtonSubtext}>
-              {isSosConfirmed ? 'Mode Simulasi' : 'Tekan Simulasi'}
-            </Text>
-          </Pressable>
-
-          {isSosConfirmed ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Atur ulang alur simulasi SOS"
-              style={styles.resetSessionButton}
-              onPress={handleResetSimulationFlow}
+              accessibilityLabel={
+                ownActiveEvent
+                  ? 'Akhiri kejadian Emergency SOS aktif'
+                  : 'Tahan 3 detik untuk mengaktifkan Emergency SOS'
+              }
+              onPress={handleMainButtonPress}
+              onPressIn={handleMainButtonPressIn}
+              onPressOut={handleMainButtonPressOut}
+              disabled={isSubmitting}
+              style={({ pressed }) => [
+                styles.sosCirclePressable,
+                ownActiveEvent && styles.sosCirclePressableActive,
+                pressed && { transform: [{ scale: 0.96 }] },
+              ]}
             >
-              <Text style={styles.resetSessionButtonText}>
-                Atur Ulang Alur Simulasi
-              </Text>
+              <LinearGradient
+                colors={
+                  ownActiveEvent
+                    ? ['#0B2039', '#16355B', '#1E4675']
+                    : isHolding
+                      ? ['#991B1B', '#DC2626']
+                      : ['#EF4444', '#DC2626', '#B91C1C']
+                }
+                start={{ x: 0.2, y: 0 }}
+                end={{ x: 0.8, y: 1 }}
+                style={styles.sosCircleGradient}
+              >
+                <Ionicons
+                  name={
+                    ownActiveEvent
+                      ? 'stop-circle-outline'
+                      : 'alert-circle-outline'
+                  }
+                  size={26}
+                  color="#FFFFFF"
+                />
+                <Text style={styles.sosCircleTitle}>
+                  {ownActiveEvent ? 'STOP' : 'SOS'}
+                </Text>
+                <Text style={styles.sosCircleHint}>
+                  {ownActiveEvent
+                    ? 'Akhiri SOS'
+                    : isHolding
+                      ? `Tahan ${secondsLeft} dtk...`
+                      : 'Tahan 3 detik'}
+                </Text>
+              </LinearGradient>
             </Pressable>
+          </View>
+
+          {!ownActiveEvent ? (
+            <View style={styles.holdProgressTrack}>
+              <View
+                style={[
+                  styles.holdProgressFill,
+                  { width: `${Math.round(holdProgressRatio * 100)}%` },
+                ]}
+              />
+            </View>
           ) : null}
+
+          <Text style={styles.sosCaption}>
+            {ownActiveEvent
+              ? 'SOS sedang aktif. Tekan STOP untuk mengakhiri atau membatalkan kejadian aktif.'
+              : 'Tahan tombol selama 3 detik untuk membuka konfirmasi aktivasi.'}
+          </Text>
         </View>
 
-        {/* Langkah 2 & 3: Muncul setelah User mengonfirmasi tombol SOS */}
-        {isSosConfirmed ? (
-          <>
-            {/* Seksi Penggunaan Lokasi (expo-location foreground) */}
-            <View style={styles.sectionCard}>
-              <View style={styles.sectionHeaderRow}>
-                <Text style={styles.sectionTitle}>
-                  1. Lokasi Perangkat (Opsional — Demo)
-                </Text>
-                <View
+        {feedback ? (
+          <View
+            style={[
+              styles.feedbackPill,
+              feedback.type === 'error' && styles.feedbackPillError,
+            ]}
+          >
+            <Ionicons
+              name={
+                feedback.type === 'error'
+                  ? 'alert-circle-outline'
+                  : 'information-circle-outline'
+              }
+              size={16}
+              color={
+                feedback.type === 'error'
+                  ? sosUserColors.danger
+                  : sosUserColors.secondary
+              }
+            />
+            <Text
+              style={[
+                styles.feedbackText,
+                feedback.type === 'error' && styles.feedbackTextError,
+              ]}
+            >
+              {feedback.text}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* DUA CARD TUJUAN BERDAMPINGAN (KETUK CARD UNTUK BUKA BOTTOM SHEET) */}
+        <View style={styles.destinationsRow}>
+          {/* A. KELUARGA */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Atur kontak darurat keluarga"
+            onPress={() => {
+              void triggerLightImpact();
+              setIsFamilySheetVisible(true);
+            }}
+            style={({ pressed }) => [
+              styles.destinationCard,
+              pressed && { opacity: 0.9 },
+            ]}
+          >
+            <View>
+              <View style={styles.destTopRow}>
+                <View style={styles.destIconBoxBlue}>
+                  <Ionicons
+                    name="people-outline"
+                    size={17}
+                    color={sosUserColors.secondary}
+                  />
+                </View>
+
+                {/* Akses Panggilan Keluarga Langsung (Hanya Non-Test Mode & Nomor Keluarga Valid) */}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Hubungi kontak keluarga via dialer"
+                  hitSlop={6}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    void handleCallPrimaryFamily();
+                  }}
                   style={[
-                    styles.locationStatusBadge,
-                    isLocationGranted && styles.locationStatusBadgeGranted,
-                    isLocationDenied && styles.locationStatusBadgeDenied,
+                    styles.quickCallBtn,
+                    (sosSettings.isTestMode || !hasValidFamilyDial) &&
+                      styles.quickCallBtnDisabled,
                   ]}
                 >
-                  <Text style={styles.locationStatusBadgeText}>
-                    {permissionLabel}
-                  </Text>
+                  <Ionicons
+                    name="call-outline"
+                    size={15}
+                    color={
+                      sosSettings.isTestMode || !hasValidFamilyDial
+                        ? sosUserColors.muted
+                        : '#FFFFFF'
+                    }
+                  />
+                </Pressable>
+              </View>
+
+              <Text style={styles.destCategoryLabel}>Keluarga</Text>
+              <Text style={styles.destPrimaryTitle} numberOfLines={1}>
+                {primaryMember ? primaryMember.name : 'Pilih Kontak'}
+              </Text>
+              <Text style={styles.destSubMeta} numberOfLines={1}>
+                {primaryMember
+                  ? `${primaryMember.relationship} • ${verifiedEligibleRecipients.length} push`
+                  : 'Ketuk untuk memilih'}
+              </Text>
+            </View>
+
+            <View style={styles.destFooterHint}>
+              <Text style={styles.destFooterHintText}>Ubah kontak</Text>
+              <Ionicons
+                name="chevron-forward"
+                size={13}
+                color={sosUserColors.secondary}
+              />
+            </View>
+          </Pressable>
+
+          {/* B. RUMAH SAKIT (STRICT SIMULASI — ZERO DIALER / ZERO EXTERNAL CALL) */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Pilih rumah sakit tujuan simulasi"
+            onPress={() => {
+              void triggerLightImpact();
+              setIsHospitalSheetVisible(true);
+            }}
+            style={({ pressed }) => [
+              styles.destinationCard,
+              pressed && { opacity: 0.9 },
+            ]}
+          >
+            <View>
+              <View style={styles.destTopRow}>
+                <View style={styles.destIconBoxRed}>
+                  <Ionicons
+                    name="medkit-outline"
+                    size={17}
+                    color={sosUserColors.danger}
+                  />
+                </View>
+                <View style={styles.simBadge}>
+                  <Text style={styles.simBadgeText}>SIMULASI</Text>
                 </View>
               </View>
 
-              <Text style={styles.sectionSubtitle}>
-                Lokasi hanya diminta untuk mendemonstrasikan pencatatan titik
-                koordinat pada mode simulasi pembelajaran. Jika izin ditolak
-                atau GPS tidak tersedia, simulasi tetap dapat dilanjutkan tanpa
-                lokasi.
+              <Text style={styles.destCategoryLabel}>Rumah Sakit</Text>
+              <Text style={styles.destPrimaryTitle} numberOfLines={1}>
+                {selectedHospital ? selectedHospital.name : 'Pilih Faskes'}
               </Text>
+              <Text style={styles.destSubMeta} numberOfLines={1}>
+                {HOSPITAL_SIMULATION_PHONE_PLACEHOLDER}
+              </Text>
+            </View>
 
+            <View style={styles.destFooterHint}>
+              <Text style={styles.destFooterSimText}>Pilih RS</Text>
+              <Ionicons
+                name="chevron-forward"
+                size={13}
+                color={sosUserColors.muted}
+              />
+            </View>
+          </Pressable>
+        </View>
+
+        {/* SATU INSET RINGKAS: BARIS LOKASI (1 BARIS) & MENU RIWAYAT SOS */}
+        <View style={styles.utilityCard}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Buka detail lokasi GPS"
+            onPress={() => {
+              void triggerLightImpact();
+              setIsGpsSheetVisible(true);
+            }}
+            style={[styles.utilityRow, styles.utilityRowDivider]}
+          >
+            <View style={styles.utilityRowLeft}>
+              <View style={styles.utilityIconWrap}>
+                <Ionicons
+                  name="location-outline"
+                  size={16}
+                  color={sosUserColors.secondary}
+                />
+              </View>
+              <Text style={styles.utilityRowText} numberOfLines={1}>
+                {locationOneLineText}
+              </Text>
+            </View>
+            <Ionicons
+              name="chevron-forward"
+              size={16}
+              color={sosUserColors.muted}
+            />
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Buka daftar riwayat Emergency SOS"
+            onPress={() => {
+              void triggerLightImpact();
+              setIsHistorySheetVisible(true);
+            }}
+            style={styles.utilityRow}
+          >
+            <View style={styles.utilityRowLeft}>
+              <View style={styles.utilityIconWrap}>
+                <Ionicons
+                  name="time-outline"
+                  size={16}
+                  color={sosUserColors.primary}
+                />
+              </View>
+              <Text style={styles.utilityRowText}>Riwayat SOS</Text>
+            </View>
+
+            <View style={styles.utilityRightMeta}>
+              <Text style={styles.utilityCountText}>
+                {isLoading ? '...' : `${historyRecords.length} catatan`}
+              </Text>
+              <Ionicons
+                name="chevron-forward"
+                size={16}
+                color={sosUserColors.muted}
+              />
+            </View>
+          </Pressable>
+        </View>
+      </ScrollView>
+
+      {/* BOTTOM SHEET 1: PENGATURAN SOS (MODE PENGUJIAN & CONSENT NOTIFIKASI) */}
+      <Modal
+        visible={isSettingsSheetVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setIsSettingsSheetVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setIsSettingsSheetVisible(false)}
+        >
+          <Pressable
+            style={[
+              styles.sheetBox,
+              { paddingBottom: Math.max(insets.bottom + 18, 24) },
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Pengaturan Emergency SOS</Text>
+              <Pressable
+                hitSlop={8}
+                onPress={() => setIsSettingsSheetVisible(false)}
+              >
+                <Ionicons name="close" size={22} color={sosUserColors.primary} />
+              </Pressable>
+            </View>
+
+            <View style={styles.settingRowCard}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.pickerRowTitle}>Mode Pengujian</Text>
+                <Text style={styles.pickerRowSub}>
+                  Aman untuk uji coba: tidak membuka dialer telepon dan tidak
+                  mengirim notifikasi push nyata ke keluarga.
+                </Text>
+              </View>
+              <Switch
+                accessibilityLabel="Aktifkan Mode Pengujian SOS"
+                value={sosSettings.isTestMode}
+                onValueChange={(val) => {
+                  void triggerSelectionHaptic();
+                  void persistSettings({ ...sosSettings, isTestMode: val });
+                }}
+                trackColor={{ false: '#FCA5A5', true: '#93C5FD' }}
+                thumbColor={
+                  sosSettings.isTestMode
+                    ? sosUserColors.primary
+                    : sosUserColors.danger
+                }
+              />
+            </View>
+
+            <View style={styles.settingRowCard}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.pickerRowTitle}>
+                  Terima Notifikasi SOS Keluarga
+                </Text>
+                <Text style={styles.pickerRowSub}>
+                  Persetujuan eksplisit agar akun Anda dapat menerima push SOS
+                  dari anggota keluarga yang terverifikasi.
+                </Text>
+              </View>
+              <Switch
+                accessibilityLabel="Izinkan terima notifikasi SOS keluarga"
+                value={sosSettings.sosNotificationsConsent}
+                onValueChange={(val) => {
+                  void triggerSelectionHaptic();
+                  void persistSettings({
+                    ...sosSettings,
+                    sosNotificationsConsent: val,
+                  });
+                }}
+                trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
+                thumbColor={
+                  sosSettings.sosNotificationsConsent
+                    ? sosUserColors.primary
+                    : '#F8FAFC'
+                }
+              />
+            </View>
+
+            <Pressable
+              style={styles.navyPrimaryBtn}
+              onPress={() => setIsSettingsSheetVisible(false)}
+            >
+              <Text style={styles.navyPrimaryBtnText}>Tutup</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* BOTTOM SHEET 2: DETAIL GPS (HANYA TAMPIL SAAT BARIS LOKASI DITEKAN) */}
+      <Modal
+        visible={isGpsSheetVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setIsGpsSheetVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setIsGpsSheetVisible(false)}
+        >
+          <Pressable
+            style={[
+              styles.sheetBox,
+              { paddingBottom: Math.max(insets.bottom + 18, 24) },
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Detail Lokasi GPS</Text>
+              <Pressable
+                hitSlop={8}
+                onPress={() => setIsGpsSheetVisible(false)}
+              >
+                <Ionicons name="close" size={22} color={sosUserColors.primary} />
+              </Pressable>
+            </View>
+
+            <View style={styles.modalSummaryBox}>
+              <View style={styles.summaryLine}>
+                <Text style={styles.summaryLineLabel}>Status Izin</Text>
+                <Text style={styles.summaryLineValue}>
+                  {getPermissionStatusLabel(permissionStatus)}
+                </Text>
+              </View>
+              <View style={styles.summaryLine}>
+                <Text style={styles.summaryLineLabel}>Latitude</Text>
+                <Text style={styles.summaryLineValue}>
+                  {location ? location.coords.latitude.toFixed(6) : 'Belum tersedia'}
+                </Text>
+              </View>
+              <View style={styles.summaryLine}>
+                <Text style={styles.summaryLineLabel}>Longitude</Text>
+                <Text style={styles.summaryLineValue}>
+                  {location ? location.coords.longitude.toFixed(6) : 'Belum tersedia'}
+                </Text>
+              </View>
+              <View style={styles.summaryLine}>
+                <Text style={styles.summaryLineLabel}>Akurasi</Text>
+                <Text style={styles.summaryLineValue}>
+                  {location && typeof location.coords.accuracy === 'number'
+                    ? `±${Math.round(location.coords.accuracy)} meter`
+                    : '-'}
+                </Text>
+              </View>
+            </View>
+
+            {locationError ? (
+              <Text
+                style={[
+                  styles.sectionSubtitle,
+                  { color: sosUserColors.danger, marginBottom: 10 },
+                ]}
+              >
+                {locationError}
+              </Text>
+            ) : null}
+
+            <Pressable
+              disabled={isLocationLoading}
+              onPress={() => {
+                void triggerLightImpact();
+                void fetchCurrentLocation();
+              }}
+              style={styles.navyPrimaryBtn}
+            >
               {isLocationLoading ? (
-                <View style={styles.stateBox}>
-                  <ActivityIndicator size="small" color={colors.primary} />
-                  <Text style={[styles.stateText, { marginTop: 8, marginBottom: 0 }]}>
-                    Meminta izin foreground & mengambil koordinat simulasi...
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <>
+                  <Ionicons name="locate-outline" size={17} color="#FFFFFF" />
+                  <Text style={styles.navyPrimaryBtnText}>
+                    {location ? 'Perbarui Lokasi GPS' : 'Ambil Lokasi GPS'}
+                  </Text>
+                </>
+              )}
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* BOTTOM SHEET 3: KONTAK DARURAT & PENERIMA PUSH KELUARGA */}
+      <Modal
+        visible={isFamilySheetVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setIsFamilySheetVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setIsFamilySheetVisible(false)}
+        >
+          <Pressable
+            style={[
+              styles.sheetBox,
+              { paddingBottom: Math.max(insets.bottom + 18, 24) },
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Kontak & Notifikasi Keluarga</Text>
+              <Pressable
+                hitSlop={8}
+                onPress={() => setIsFamilySheetVisible(false)}
+              >
+                <Ionicons name="close" size={22} color={sosUserColors.primary} />
+              </Pressable>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {familyMembers.length === 0 ? (
+                <View style={styles.emptyBox}>
+                  <Text style={styles.emptyText}>
+                    Belum ada data anggota keluarga. Tambahkan kontak darurat di
+                    menu Keluarga.
+                  </Text>
+                  <Pressable
+                    style={[
+                      styles.navyPrimaryBtn,
+                      { paddingHorizontal: 18, marginTop: 6 },
+                    ]}
+                    onPress={() => {
+                      setIsFamilySheetVisible(false);
+                      router.push('/family');
+                    }}
+                  >
+                    <Text style={styles.navyPrimaryBtnText}>
+                      Buka Menu Keluarga
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : (
+                <>
+                  <Text style={styles.fieldLabel}>
+                    Kontak Darurat Utama (Untuk Dialer)
+                  </Text>
+                  {familyMembers.map((member) => {
+                    const isPrimary =
+                      sosSettings.primaryContactMemberId === member.id;
+                    const effective = getMemberEffectiveContact(member);
+                    return (
+                      <Pressable
+                        key={`primary-${member.id}`}
+                        onPress={() => {
+                          void triggerSelectionHaptic();
+                          void persistSettings({
+                            ...sosSettings,
+                            primaryContactMemberId: member.id,
+                          });
+                        }}
+                        style={[
+                          styles.pickerRowCard,
+                          isPrimary && styles.pickerRowCardActive,
+                        ]}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.pickerRowTitle}>
+                            {member.name} ({member.relationship})
+                          </Text>
+                          <Text style={styles.pickerRowSub}>
+                            {effective.source === 'emergency'
+                              ? maskContactNumber(effective.phone)
+                              : effective.source === 'linked_profile'
+                                ? `${maskContactNumber(effective.phone)} • Nomor akun keluarga (belum diverifikasi)`
+                                : 'Nomor kontak belum diisi'}
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name={
+                            isPrimary
+                              ? 'radio-button-on'
+                              : 'radio-button-off'
+                          }
+                          size={20}
+                          color={
+                            isPrimary
+                              ? sosUserColors.primary
+                              : sosUserColors.muted
+                          }
+                        />
+                      </Pressable>
+                    );
+                  })}
+
+                  <Text style={[styles.fieldLabel, { marginTop: 10 }]}>
+                    Penerima Push SOS (Akun CareFam Terverifikasi)
+                  </Text>
+                  <Text style={[styles.sectionSubtitle, { marginBottom: 8 }]}>
+                    Hanya anggota dengan akun tertaut, persetujuan aktif, dan
+                    token push yang dapat menerima push darurat.
+                  </Text>
+
+                  {familyMembers.map((member) => {
+                    const status = recipientStatuses[member.id];
+                    const isSelected =
+                      sosSettings.recipientMemberIds.includes(member.id);
+                    const statusLabel = status?.isEligibleForPush
+                      ? 'Terverifikasi • Siap menerima push'
+                      : status?.hasVerifiedAccount
+                        ? status.hasConsent
+                          ? 'Akun tertaut • Token push belum aktif'
+                          : 'Akun tertaut • Menunggu persetujuan'
+                        : 'Belum tertaut ke akun CareFam';
+
+                    return (
+                      <Pressable
+                        key={`push-${member.id}`}
+                        disabled={!status?.hasVerifiedAccount}
+                        onPress={() => {
+                          void triggerSelectionHaptic();
+                          toggleRecipientMember(member.id);
+                        }}
+                        style={[
+                          styles.pickerRowCard,
+                          isSelected && styles.pickerRowCardActive,
+                          !status?.hasVerifiedAccount && { opacity: 0.55 },
+                        ]}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.pickerRowTitle}>
+                            {member.name}
+                          </Text>
+                          <Text style={styles.pickerRowSub}>{statusLabel}</Text>
+                        </View>
+                        <Ionicons
+                          name={isSelected ? 'checkbox' : 'square-outline'}
+                          size={20}
+                          color={
+                            status?.hasVerifiedAccount
+                              ? sosUserColors.primary
+                              : '#94A3B8'
+                          }
+                        />
+                      </Pressable>
+                    );
+                  })}
+
+                  {primaryMember && hasValidFamilyDial ? (
+                    <Pressable
+                      disabled={sosSettings.isTestMode}
+                      onPress={() => {
+                        setIsFamilySheetVisible(false);
+                        void handleCallPrimaryFamily();
+                      }}
+                      style={[
+                        styles.softActionBtn,
+                        { marginTop: 6, marginBottom: 8 },
+                        sosSettings.isTestMode && { opacity: 0.55 },
+                      ]}
+                    >
+                      <Ionicons
+                        name="call-outline"
+                        size={16}
+                        color={sosUserColors.primary}
+                      />
+                      <Text style={styles.softActionBtnText}>
+                        {sosSettings.isTestMode
+                          ? 'Dialer Nonaktif (Mode Pengujian)'
+                          : `Hubungi ${primaryMember.name}`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </>
+              )}
+
+              <Pressable
+                style={[styles.navyPrimaryBtn, { marginTop: 4 }]}
+                onPress={() => setIsFamilySheetVisible(false)}
+              >
+                <Text style={styles.navyPrimaryBtnText}>Selesai</Text>
+              </Pressable>
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* BOTTOM SHEET 4: PILIH RUMAH SAKIT TUJUAN (SIMULASI) */}
+      <Modal
+        visible={isHospitalSheetVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setIsHospitalSheetVisible(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setIsHospitalSheetVisible(false)}
+        >
+          <Pressable
+            style={[
+              styles.sheetBox,
+              { paddingBottom: Math.max(insets.bottom + 18, 24) },
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>
+                Pilih Rumah Sakit (SIMULASI)
+              </Text>
+              <Pressable
+                hitSlop={8}
+                onPress={() => setIsHospitalSheetVisible(false)}
+              >
+                <Ionicons name="close" size={22} color={sosUserColors.primary} />
+              </Pressable>
+            </View>
+
+            <Text style={[styles.sectionSubtitle, { marginBottom: 10 }]}>
+              Seluruh permintaan rumah sakit hanya berupa simulasi di aplikasi
+              dan tidak pernah menghubungi rumah sakit sungguhan.
+            </Text>
+
+            <TextInput
+              style={styles.searchInput}
+              placeholder="Cari rumah sakit, klinik, atau kota..."
+              placeholderTextColor="#8A9BB0"
+              value={hospitalSearch}
+              onChangeText={setHospitalSearch}
+            />
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {filteredHospitals.length === 0 ? (
+                <View style={styles.emptyBox}>
+                  <Text style={styles.emptyText}>
+                    Tidak ada fasilitas kesehatan yang cocok.
                   </Text>
                 </View>
-              ) : locationError ? (
-                <View style={styles.errorBox}>
-                  <Text style={styles.errorBoxText}>{locationError}</Text>
-                </View>
-              ) : null}
+              ) : (
+                filteredHospitals.map((hospital) => {
+                  const active = sosSettings.selectedHospitalId === hospital.id;
+                  return (
+                    <Pressable
+                      key={hospital.id}
+                      onPress={() => {
+                        void triggerSelectionHaptic();
+                        void persistSettings({
+                          ...sosSettings,
+                          selectedHospitalId: hospital.id,
+                        });
+                        setIsHospitalSheetVisible(false);
+                      }}
+                      style={[
+                        styles.pickerRowCard,
+                        active && styles.pickerRowCardActive,
+                      ]}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.pickerRowTitle}>
+                          {hospital.name}
+                        </Text>
+                        <Text style={styles.pickerRowSub} numberOfLines={2}>
+                          {hospital.facility_type}
+                          {hospital.city ? ` • ${hospital.city}` : ''} •{' '}
+                          {HOSPITAL_SIMULATION_PHONE_PLACEHOLDER}
+                        </Text>
+                      </View>
+                      <Ionicons
+                        name={active ? 'checkmark-circle' : 'ellipse-outline'}
+                        size={20}
+                        color={
+                          active ? sosUserColors.primary : sosUserColors.muted
+                        }
+                      />
+                    </Pressable>
+                  );
+                })
+              )}
 
-              {!isLocationLoading &&
-              useLocationForDemo &&
-              isLocationGranted &&
-              location !== null ? (
-                <View style={styles.coordsBox}>
-                  <View style={styles.coordsRow}>
-                    <Text style={styles.coordsLabel}>Latitude (Demo)</Text>
-                    <Text style={styles.coordsValue}>
-                      {location.coords.latitude.toFixed(6)}
-                    </Text>
-                  </View>
-                  <View style={styles.coordsRow}>
-                    <Text style={styles.coordsLabel}>Longitude (Demo)</Text>
-                    <Text style={styles.coordsValue}>
-                      {location.coords.longitude.toFixed(6)}
-                    </Text>
-                  </View>
-                  <View style={styles.coordsRow}>
-                    <Text style={styles.coordsLabel}>Akurasi</Text>
-                    <Text style={styles.coordsValue}>
-                      {location.coords.accuracy !== null
-                        ? `±${Math.round(location.coords.accuracy)} meter`
-                        : 'Tidak tersedia'}
-                    </Text>
-                  </View>
-                </View>
-              ) : !isLocationLoading ? (
-                <View style={styles.coordsBox}>
-                  <Text style={styles.coordsLabel}>
-                    Mode saat ini:{' '}
-                    <Text style={{ fontWeight: '700', color: colors.text }}>
-                      Alternatif simulasi tanpa lokasi perangkat
-                    </Text>
-                  </Text>
-                </View>
-              ) : null}
+              <Pressable
+                style={[styles.softActionBtn, { marginTop: 8 }]}
+                onPress={() => {
+                  setIsHospitalSheetVisible(false);
+                  router.push('/hospital-finder');
+                }}
+              >
+                <Ionicons
+                  name="navigate-outline"
+                  size={16}
+                  color={sosUserColors.primary}
+                />
+                <Text style={styles.softActionBtnText}>
+                  Buka Hospital Finder
+                </Text>
+              </Pressable>
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
-              <View style={styles.locationButtonRow}>
+      {/* BOTTOM SHEET 5: DAFTAR & PENGELOLAAN RIWAYAT SOS (SOFT DELETE) */}
+      <Modal
+        visible={isHistorySheetVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          resetHistorySelectionState();
+          setIsHistorySheetVisible(false);
+        }}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => {
+            resetHistorySelectionState();
+            setIsHistorySheetVisible(false);
+          }}
+        >
+          <Pressable
+            style={[
+              styles.sheetBox,
+              { paddingBottom: Math.max(insets.bottom + 18, 24) },
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Riwayat Emergency SOS</Text>
+              <View style={styles.sheetHeaderActions}>
+                {deletableOwnHistory.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Opsi kelola riwayat SOS"
+                    hitSlop={6}
+                    onPress={() => {
+                      void triggerSelectionHaptic();
+                      setIsHistoryMenuOpen((prev) => !prev);
+                    }}
+                    style={styles.sheetIconBtn}
+                  >
+                    <Ionicons
+                      name="ellipsis-horizontal"
+                      size={18}
+                      color={sosUserColors.primary}
+                    />
+                  </Pressable>
+                ) : null}
+
                 <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Izinkan dan ambil lokasi untuk simulasi"
-                  style={styles.primarySmallButton}
-                  disabled={isLocationLoading}
+                  hitSlop={8}
                   onPress={() => {
-                    void handleRequestLocationDemo();
+                    resetHistorySelectionState();
+                    setIsHistorySheetVisible(false);
                   }}
                 >
-                  <Text style={styles.primarySmallButtonText}>
-                    {location !== null && useLocationForDemo
-                      ? 'Perbarui Lokasi (Demo)'
-                      : 'Izinkan & Ambil Lokasi'}
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Lanjutkan simulasi tanpa lokasi"
-                  style={styles.secondarySmallButton}
-                  disabled={isLocationLoading}
-                  onPress={handleSkipLocationDemo}
-                >
-                  <Text style={styles.secondarySmallButtonText}>
-                    Simulasi Tanpa Lokasi
-                  </Text>
+                  <Ionicons
+                    name="close"
+                    size={22}
+                    color={sosUserColors.primary}
+                  />
                 </Pressable>
               </View>
             </View>
 
-            {/* Seksi Pilihan Dua Jalur Bantuan */}
-            <View style={styles.sectionCard}>
-              <View style={styles.sectionHeaderRow}>
-                <Text style={styles.sectionTitle}>
-                  2. Pilih Jalur Bantuan (Simulasi)
-                </Text>
-                <View style={styles.demoBadge}>
-                  <Text style={styles.demoBadgeText}>SIMULASI</Text>
+            {/* Menu Titik Tiga Minimalis: Pilih Beberapa / Bersihkan Riwayat Selesai */}
+            {isHistoryMenuOpen && deletableOwnHistory.length > 0 ? (
+              <View style={styles.historyMenuBar}>
+                <Pressable
+                  onPress={() => {
+                    void triggerSelectionHaptic();
+                    setIsHistorySelectMode((prev) => !prev);
+                    setSelectedHistoryIds([]);
+                    setIsHistoryMenuOpen(false);
+                  }}
+                  style={styles.historyMenuPill}
+                >
+                  <Ionicons
+                    name="checkbox-outline"
+                    size={15}
+                    color={sosUserColors.primary}
+                  />
+                  <Text style={styles.historyMenuPillText}>
+                    {isHistorySelectMode ? 'Selesai Pilih' : 'Pilih Beberapa'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  disabled={isManagingHistory}
+                  onPress={handleClearCompletedHistory}
+                  style={[styles.historyMenuPill, styles.historyMenuPillDanger]}
+                >
+                  <Ionicons
+                    name="trash-outline"
+                    size={15}
+                    color={sosUserColors.dangerDark}
+                  />
+                  <Text
+                    style={[
+                      styles.historyMenuPillText,
+                      styles.historyMenuPillTextDanger,
+                    ]}
+                  >
+                    Bersihkan Selesai
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {historyRecords.length === 0 ? (
+                <View style={styles.emptyBox}>
+                  <Ionicons
+                    name="shield-outline"
+                    size={26}
+                    color={sosUserColors.secondary}
+                  />
+                  <Text style={styles.emptyText}>
+                    Belum ada riwayat kejadian Emergency SOS pada akun ini.
+                  </Text>
                 </View>
-              </View>
-              <Text style={styles.sectionSubtitle}>
-                Pilih salah satu jalur di bawah untuk menjalankan simulasi di
-                dalam aplikasi tanpa menghubungi pihak eksternal.
-              </Text>
+              ) : (
+                historyRecords.map((item) => {
+                  const pill = getStatusPillColors(item.status);
+                  const hospitalLabel =
+                    item.selected_hospital_name || item.dispatched_facility;
+                  const isOwnCompleted =
+                    item.user_id === activeUserId &&
+                    (item.status === 'resolved' || item.status === 'cancelled');
+                  const isSelected = selectedHistoryIds.includes(item.id);
 
-              <View style={styles.channelTabsRow}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Pilih jalur Kontak Keluarga"
-                  style={[
-                    styles.channelTabCard,
-                    selectedChannel === 'family_contact' &&
-                      styles.channelTabCardActive,
-                  ]}
-                  onPress={() => {
-                    if (selectedChannel !== 'family_contact') {
-                      void triggerSelectionHaptic();
-                    }
-                    setSelectedChannel('family_contact');
-                    setSubmitError(null);
-                  }}
-                >
-                  <Text style={styles.channelTabIcon}>👨‍👩‍👧</Text>
-                  <Text style={styles.channelTabTitle}>Kontak Keluarga</Text>
-                  <Text style={styles.channelTabSubtitle}>
-                    Data keluarga CareFam
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Pilih jalur Cari Ambulans"
-                  style={[
-                    styles.channelTabCard,
-                    selectedChannel === 'ambulance_demo' &&
-                      styles.channelTabCardAmbulanceActive,
-                  ]}
-                  onPress={() => {
-                    if (selectedChannel !== 'ambulance_demo') {
-                      void triggerSelectionHaptic();
-                    }
-                    setSelectedChannel('ambulance_demo');
-                    setSubmitError(null);
-                  }}
-                >
-                  <Text style={styles.channelTabIcon}>🚑</Text>
-                  <Text style={styles.channelTabTitle}>Cari Ambulans</Text>
-                  <Text style={styles.channelTabSubtitle}>
-                    Layanan Demo Simulasi
-                  </Text>
-                </Pressable>
-              </View>
-
-              {/* JALUR A: KONTAK KELUARGA */}
-              {selectedChannel === 'family_contact' ? (
-                <View>
-                  <Text style={styles.fieldLabel}>
-                    Pilih Anggota Keluarga (Sumber: Data Keluarga CareFam)
-                  </Text>
-
-                  {isFamilyLoading ? (
-                    <View style={styles.stateBox}>
-                      <ActivityIndicator size="small" color={colors.primary} />
-                      <Text style={[styles.stateText, { marginTop: 8, marginBottom: 0 }]}>
-                        Memuat data anggota keluarga dari CareFam...
-                      </Text>
-                    </View>
-                  ) : familyError ? (
-                    <View style={styles.errorBox}>
-                      <Text style={styles.errorBoxText}>{familyError}</Text>
-                      <Pressable
-                        style={[styles.secondarySmallButton, { marginTop: 8 }]}
-                        onPress={() => {
-                          void loadFamilyData();
-                        }}
-                      >
-                        <Text style={styles.secondarySmallButtonText}>
-                          Muat Ulang Data Keluarga
-                        </Text>
-                      </Pressable>
-                    </View>
-                  ) : familyMembers.length === 0 ||
-                    membersWithEmergencyContact.length === 0 ? (
-                    <View style={styles.stateBox}>
-                      <Text style={styles.stateTitle}>
-                        Kontak Darurat Keluarga Belum Tersedia
-                      </Text>
-                      <Text style={styles.stateText}>
-                        {familyMembers.length === 0
-                          ? 'Belum ada data anggota keluarga yang tersimpan pada akun Anda. Lengkapi data keluarga terlebih dahulu untuk menggunakan jalur Kontak Keluarga.'
-                          : 'Anggota keluarga Anda belum memiliki kontak darurat. Silakan lengkapi kontak darurat di halaman Keluarga Saya.'}
-                      </Text>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Buka halaman Keluarga Saya"
-                        style={styles.primarySmallButton}
-                        onPress={() => {
-                          void triggerLightImpact();
-                          router.push('/family');
-                        }}
-                      >
-                        <Text style={styles.primarySmallButtonText}>
-                          Lengkapi Data Keluarga →
-                        </Text>
-                      </Pressable>
-                    </View>
-                  ) : (
-                    familyMembers.map((member) => {
-                      const isSelected = selectedFamilyId === member.id;
-                      const hasContact = Boolean(
-                        member.emergencyContact?.trim()
-                      );
-
-                      return (
-                        <Pressable
-                          key={member.id}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Pilih anggota keluarga ${member.name}`}
-                          style={[
-                            styles.targetCard,
-                            isSelected && styles.targetCardSelected,
-                            !hasContact && { opacity: 0.65 },
-                          ]}
-                          onPress={() => {
-                            if (selectedFamilyId !== member.id) {
-                              void triggerSelectionHaptic();
+                  return (
+                    <Pressable
+                      key={item.id}
+                      onPress={() => {
+                        if (isHistorySelectMode) {
+                          if (isOwnCompleted) {
+                            void triggerSelectionHaptic();
+                            toggleHistorySelection(item.id);
+                          }
+                          return;
+                        }
+                        resetHistorySelectionState();
+                        setIsHistorySheetVisible(false);
+                        setDetailRecord(item);
+                      }}
+                      style={[
+                        styles.historyItemCard,
+                        isSelected && styles.historyItemCardSelected,
+                        isHistorySelectMode &&
+                          !isOwnCompleted && { opacity: 0.52 },
+                      ]}
+                    >
+                      <View style={styles.historyItemRow}>
+                        {isHistorySelectMode ? (
+                          <Ionicons
+                            name={
+                              !isOwnCompleted
+                                ? 'lock-closed-outline'
+                                : isSelected
+                                  ? 'checkbox'
+                                  : 'square-outline'
                             }
-                            setSelectedFamilyId(member.id);
-                            setSubmitError(null);
-                          }}
-                        >
-                          <View style={styles.targetHeaderRow}>
-                            <Text style={styles.targetName}>{member.name}</Text>
-                            <View style={styles.targetBadge}>
-                              <Text style={styles.targetBadgeText}>
-                                {member.relationship}
+                            size={20}
+                            color={
+                              isOwnCompleted
+                                ? sosUserColors.primary
+                                : sosUserColors.muted
+                            }
+                          />
+                        ) : null}
+
+                        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                          <View style={styles.historyTopRow}>
+                            <Text style={styles.historyDate}>
+                              {formatDateTime(item.created_at)}
+                            </Text>
+                            <View
+                              style={[
+                                styles.statusPill,
+                                { backgroundColor: pill.bg },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.statusPillText,
+                                  { color: pill.text },
+                                ]}
+                              >
+                                {getSOSSimulationStatusLabel(item.status)}
                               </Text>
                             </View>
                           </View>
-                          <Text style={styles.targetContactText}>
-                            Kontak Darurat:{' '}
-                            {hasContact
-                              ? maskContactNumber(member.emergencyContact)
-                              : 'Belum diisi di profil keluarga'}
-                          </Text>
-                          <Text style={styles.targetDetailText}>
-                            Nomor disamarkan untuk privasi. Simulasi tidak
-                            mengirim SMS atau menelepon nomor asli.
-                          </Text>
-                        </Pressable>
-                      );
-                    })
-                  )}
-                </View>
-              ) : (
-                /* JALUR B: CARI AMBULANS (DATA DEMO TERPISAH) */
-                <View>
-                  <Text style={styles.fieldLabel}>
-                    Pilih Layanan Ambulans Demo (Bukan Layanan Nyata)
-                  </Text>
 
-                  {DEMO_AMBULANCE_SERVICES.map((service) => {
-                    const isSelected = selectedAmbulanceId === service.id;
+                          <Text style={styles.historyTitle} numberOfLines={1}>
+                            {item.primary_contact_name ||
+                              item.family_member_name ||
+                              item.caller_name}
+                          </Text>
 
-                    return (
-                      <Pressable
-                        key={service.id}
-                        accessibilityRole="button"
-                        accessibilityLabel={`Pilih ${service.name}`}
-                        style={[
-                          styles.targetCard,
-                          isSelected && styles.targetCardAmbulanceSelected,
-                        ]}
-                        onPress={() => {
-                          if (selectedAmbulanceId !== service.id) {
-                            void triggerSelectionHaptic();
-                          }
-                          setSelectedAmbulanceId(service.id);
-                          setSubmitError(null);
-                        }}
-                      >
-                        <View style={styles.targetHeaderRow}>
-                          <Text style={styles.targetName}>{service.name}</Text>
-                          <View style={styles.demoBadge}>
-                            <Text style={styles.demoBadgeText}>
-                              {service.label} • {service.demoCode}
-                            </Text>
-                          </View>
+                          <Text style={styles.historyMeta} numberOfLines={1}>
+                            {item.is_test_mode ? 'Mode Pengujian • ' : ''}
+                            {hospitalLabel
+                              ? `RS: ${hospitalLabel}`
+                              : 'Tanpa tujuan RS'}
+                          </Text>
                         </View>
-                        <Text
-                          style={[
-                            styles.targetContactText,
-                            { color: sosUserColors.dangerDark },
-                          ]}
-                        >
-                          {service.category}
-                        </Text>
-                        <Text style={styles.targetDetailText}>
-                          {service.description}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              )}
 
-              {/* Kategori Simulasi & Catatan Singkat */}
-              <Text style={styles.fieldLabel}>Kategori Skenario Simulasi</Text>
-              <View style={styles.chipsRow}>
-                {EMERGENCY_CATEGORY_OPTIONS.map((opt) => {
-                  const isSelected = emergencyType === opt.key;
+                        {/* Ikon Hapus Individual (Hanya Riwayat Selesai/Dibatalkan Milik Sendiri) */}
+                        {!isHistorySelectMode && isOwnCompleted ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Hapus riwayat SOS ini"
+                            hitSlop={6}
+                            disabled={isManagingHistory}
+                            onPress={(e) => {
+                              e.stopPropagation();
+                              void triggerLightImpact();
+                              handleDeleteSingleHistory(item);
+                            }}
+                            style={styles.historyTrashBtn}
+                          >
+                            <Ionicons
+                              name="trash-outline"
+                              size={15}
+                              color={sosUserColors.danger}
+                            />
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  );
+                })
+              )}
+            </ScrollView>
+
+            {/* Footer Aksi Multi-Pilih */}
+            {isHistorySelectMode ? (
+              <View style={styles.historyBulkFooter}>
+                <Pressable
+                  onPress={resetHistorySelectionState}
+                  style={[styles.detailCancelBtn, { backgroundColor: '#F1F5F9' }]}
+                >
+                  <Text
+                    style={[
+                      styles.detailCancelBtnText,
+                      { color: sosUserColors.muted },
+                    ]}
+                  >
+                    Batal
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  disabled={
+                    selectedHistoryIds.length === 0 || isManagingHistory
+                  }
+                  onPress={handleDeleteSelectedHistory}
+                  style={[
+                    styles.detailResolveBtn,
+                    { backgroundColor: sosUserColors.danger },
+                    (selectedHistoryIds.length === 0 || isManagingHistory) && {
+                      opacity: 0.45,
+                    },
+                  ]}
+                >
+                  {isManagingHistory ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text style={styles.detailResolveBtnText}>
+                      Hapus ({selectedHistoryIds.length})
+                    </Text>
+                  )}
+                </Pressable>
+              </View>
+            ) : null}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* BOTTOM SHEET 5B: KONFIRMASI PENGHENTIAN SOS (STOP / AKHIRI SOS) */}
+      <Modal
+        visible={isStopConfirmVisible && ownActiveEvent !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!isSubmitting) setIsStopConfirmVisible(false);
+        }}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => {
+            if (!isSubmitting) setIsStopConfirmVisible(false);
+          }}
+        >
+          {ownActiveEvent ? (
+            <Pressable
+              style={[
+                styles.sheetBox,
+                { paddingBottom: Math.max(insets.bottom + 18, 24) },
+              ]}
+              onPress={(e) => e.stopPropagation()}
+            >
+              <View style={styles.sheetHandle} />
+              <View style={styles.sheetHeader}>
+                <Text style={styles.sheetTitle}>Akhiri Emergency SOS</Text>
+                <Pressable
+                  hitSlop={8}
+                  disabled={isSubmitting}
+                  onPress={() => setIsStopConfirmVisible(false)}
+                >
+                  <Ionicons
+                    name="close"
+                    size={22}
+                    color={sosUserColors.primary}
+                  />
+                </Pressable>
+              </View>
+
+              <View style={styles.modalSummaryBox}>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>Waktu Aktivasi</Text>
+                  <Text style={styles.summaryLineValue}>
+                    {formatDateTime(ownActiveEvent.created_at)}
+                  </Text>
+                </View>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>
+                    Kontak Saat Kejadian
+                  </Text>
+                  <Text style={styles.summaryLineValue}>
+                    {ownActiveEvent.primary_contact_name ||
+                      ownActiveEvent.family_member_name ||
+                      '-'}
+                  </Text>
+                </View>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>Mode</Text>
+                  <Text style={styles.summaryLineValue}>
+                    {ownActiveEvent.is_test_mode
+                      ? 'Mode Pengujian'
+                      : 'SOS Aktif'}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.honestNoticeBox}>
+                <Ionicons
+                  name="information-circle-outline"
+                  size={16}
+                  color={sosUserColors.warning}
+                />
+                <Text style={styles.honestNoticeText}>
+                  Mengakhiri SOS menutup status aktif di aplikasi dan dashboard
+                  admin, namun tidak menyatakan kondisi medis sudah aman secara
+                  otomatis.
+                  {!ownActiveEvent.is_test_mode &&
+                  ((ownActiveEvent.notified_family_count ?? 0) > 0 ||
+                    (ownActiveEvent.notified_user_ids?.length ?? 0) > 0)
+                    ? ' Anggota keluarga yang sebelumnya menerima peringatan akan dikabari bahwa SOS telah diakhiri.'
+                    : ''}
+                </Text>
+              </View>
+
+              <View style={{ gap: 8 }}>
+                <Pressable
+                  disabled={isSubmitting}
+                  onPress={() => {
+                    void handleResolveOrCancelSos(ownActiveEvent, 'resolved');
+                  }}
+                  style={[
+                    styles.navyPrimaryBtn,
+                    isSubmitting && { opacity: 0.7 },
+                  ]}
+                >
+                  {isSubmitting ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <>
+                      <Ionicons
+                        name="checkmark-circle-outline"
+                        size={18}
+                        color="#FFFFFF"
+                      />
+                      <Text style={styles.navyPrimaryBtnText}>
+                        Selesaikan SOS (Resolved)
+                      </Text>
+                    </>
+                  )}
+                </Pressable>
+
+                <Pressable
+                  disabled={isSubmitting}
+                  onPress={() => {
+                    void handleResolveOrCancelSos(ownActiveEvent, 'cancelled');
+                  }}
+                  style={[
+                    styles.softActionBtn,
+                    { backgroundColor: sosUserColors.dangerSoft },
+                    isSubmitting && { opacity: 0.7 },
+                  ]}
+                >
+                  <Ionicons
+                    name="close-circle-outline"
+                    size={18}
+                    color={sosUserColors.dangerDark}
+                  />
+                  <Text
+                    style={[
+                      styles.softActionBtnText,
+                      { color: sosUserColors.dangerDark },
+                    ]}
+                  >
+                    Batalkan SOS (Cancelled)
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  disabled={isSubmitting}
+                  onPress={() => setIsStopConfirmVisible(false)}
+                  style={styles.cancelOutlineBtn}
+                >
+                  <Text style={styles.cancelOutlineBtnText}>Tetap Aktif</Text>
+                </Pressable>
+              </View>
+            </Pressable>
+          ) : null}
+        </Pressable>
+      </Modal>
+
+      {/* BOTTOM SHEET 6: KONFIRMASI AKTIVASI SOS */}
+      <Modal
+        visible={isConfirmVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!isSubmitting) setIsConfirmVisible(false);
+        }}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => {
+            if (!isSubmitting) setIsConfirmVisible(false);
+          }}
+        >
+          <Pressable
+            style={[
+              styles.sheetBox,
+              { paddingBottom: Math.max(insets.bottom + 18, 24) },
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Konfirmasi Aktivasi SOS</Text>
+              <Pressable
+                hitSlop={8}
+                disabled={isSubmitting}
+                onPress={() => setIsConfirmVisible(false)}
+              >
+                <Ionicons name="close" size={22} color={sosUserColors.primary} />
+              </Pressable>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <View style={styles.modalSummaryBox}>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>Mode</Text>
+                  <Text style={styles.summaryLineValue}>
+                    {sosSettings.isTestMode
+                      ? 'Mode Pengujian (Aman)'
+                      : 'SOS Aktif (Keluarga)'}
+                  </Text>
+                </View>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>Kontak Dipilih</Text>
+                  <Text style={styles.summaryLineValue}>
+                    {primaryMember
+                      ? `${primaryMember.name} (${primaryMember.relationship})`
+                      : 'Belum dipilih'}
+                  </Text>
+                </View>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>Push Keluarga</Text>
+                  <Text style={styles.summaryLineValue}>
+                    {sosSettings.isTestMode
+                      ? 'Nonaktif pada Mode Uji'
+                      : `${verifiedEligibleRecipients.length} akun terverifikasi`}
+                  </Text>
+                </View>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>RS (SIMULASI)</Text>
+                  <Text style={styles.summaryLineValue}>
+                    {selectedHospital
+                      ? `${selectedHospital.name} (SIMULASI)`
+                      : 'Belum dipilih'}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.settingRowCard}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.pickerRowTitle}>
+                    Lampirkan Lokasi GPS
+                  </Text>
+                  <Text style={styles.pickerRowSub}>
+                    Menggunakan izin lokasi foreground saat ini
+                  </Text>
+                </View>
+                <Switch
+                  value={includeGps}
+                  onValueChange={setIncludeGps}
+                  trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
+                  thumbColor={includeGps ? sosUserColors.primary : '#F8FAFC'}
+                />
+              </View>
+
+              <Text style={styles.fieldLabel}>Kategori Kondisi</Text>
+              <View style={styles.chipsWrap}>
+                {EMERGENCY_CATEGORIES.map((cat) => {
+                  const active = emergencyType === cat.key;
                   return (
                     <Pressable
-                      key={opt.key}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Pilih kategori ${opt.label}`}
-                      style={[styles.chip, isSelected && styles.chipSelected]}
-                      onPress={() => {
-                        if (emergencyType !== opt.key) {
-                          void triggerSelectionHaptic();
-                        }
-                        setEmergencyType(opt.key);
-                      }}
+                      key={cat.key}
+                      onPress={() => setEmergencyType(cat.key)}
+                      style={[
+                        styles.choiceChip,
+                        active && styles.choiceChipSelected,
+                      ]}
                     >
                       <Text
                         style={[
-                          styles.chipText,
-                          isSelected && styles.chipTextSelected,
+                          styles.choiceChipText,
+                          active && styles.choiceChipTextSelected,
                         ]}
                       >
-                        {opt.label}
+                        {cat.label}
                       </Text>
                     </Pressable>
                   );
                 })}
               </View>
 
-              <Text style={styles.fieldLabel}>
-                Catatan Simulasi (Opsional)
-              </Text>
+              <Text style={styles.fieldLabel}>Catatan Singkat (Opsional)</Text>
               <TextInput
                 style={styles.notesInput}
-                placeholder="Contoh: Pengujian skenario demo Pekan Demo Modul 5..."
-                placeholderTextColor={colors.muted}
+                placeholder="Contoh: Butuh pendampingan segera di rumah"
+                placeholderTextColor="#8A9BB0"
+                value={sosNotes}
+                onChangeText={setSosNotes}
                 multiline
-                value={simulationNotes}
-                onChangeText={setSimulationNotes}
+                maxLength={200}
                 editable={!isSubmitting}
               />
 
-              {submitError ? (
-                <View style={styles.errorBox}>
-                  <Text style={styles.errorBoxText}>{submitError}</Text>
-                </View>
-              ) : null}
-
-              {/* Tombol Eksekusi Simulasi */}
               <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  selectedChannel === 'family_contact'
-                    ? 'Simulasikan Pemberitahuan ke Kontak Keluarga'
-                    : 'Simulasikan Panggilan Ambulans Demo'
-                }
-                style={[
-                  styles.simulateSubmitButton,
-                  selectedChannel === 'ambulance_demo' &&
-                    styles.simulateSubmitAmbulance,
-                  (isSubmitting ||
-                    (selectedChannel === 'family_contact' &&
-                      membersWithEmergencyContact.length === 0)) &&
-                    styles.simulateSubmitDisabled,
-                ]}
-                disabled={
-                  isSubmitting ||
-                  (selectedChannel === 'family_contact' &&
-                    membersWithEmergencyContact.length === 0)
-                }
+                disabled={isSubmitting}
                 onPress={() => {
-                  void handleRunSimulation();
+                  void handleConfirmActivateSos();
                 }}
+                style={[
+                  styles.confirmPrimaryBtn,
+                  isSubmitting && { opacity: 0.7 },
+                ]}
               >
                 {isSubmitting ? (
                   <ActivityIndicator size="small" color="#FFFFFF" />
                 ) : (
                   <>
                     <Ionicons
-                      name={
-                        selectedChannel === 'family_contact'
-                          ? 'notifications-outline'
-                          : 'medkit-outline'
-                      }
+                      name="shield-checkmark-outline"
                       size={18}
                       color="#FFFFFF"
                     />
-                    <Text style={styles.simulateSubmitText}>
-                      {selectedChannel === 'family_contact'
-                        ? 'Simulasikan Pemberitahuan'
-                        : 'Simulasikan Panggilan'}
+                    <Text style={styles.confirmPrimaryBtnText}>
+                      {sosSettings.isTestMode
+                        ? 'Jalankan Mode Pengujian SOS'
+                        : 'Konfirmasi & Aktifkan SOS'}
                     </Text>
                   </>
                 )}
               </Pressable>
-            </View>
-          </>
-        ) : null}
 
-        {/* Seksi Riwayat Permintaan Simulasi User (Sinkron Status Admin) */}
-        <View style={styles.sectionCard}>
-          <View style={styles.sectionHeaderRow}>
-            <Text style={styles.sectionTitle}>Riwayat Simulasi SOS Saya</Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Muat ulang riwayat simulasi SOS"
-              onPress={() => {
-                void triggerLightImpact();
-                void loadHistory(true);
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 12,
-                  fontWeight: '700',
-                  color: colors.primary,
-                }}
+              <Pressable
+                disabled={isSubmitting}
+                onPress={() => setIsConfirmVisible(false)}
+                style={styles.cancelOutlineBtn}
               >
-                Muat Ulang
-              </Text>
-            </Pressable>
-          </View>
-          <Text style={styles.sectionSubtitle}>
-            Menampilkan catatan simulasi milik akun Anda dan pembaruan status
-            dari Admin SOS Monitoring.
-          </Text>
+                <Text style={styles.cancelOutlineBtnText}>Batal</Text>
+              </Pressable>
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
-          {isHistoryLoading && !isRefreshing ? (
-            <View style={styles.stateBox}>
-              <ActivityIndicator size="small" color={colors.primary} />
-              <Text style={[styles.stateText, { marginTop: 8, marginBottom: 0 }]}>
-                Memuat riwayat simulasi dari Supabase...
-              </Text>
-            </View>
-          ) : historyError ? (
-            <View style={styles.errorBox}>
-              <Text style={styles.errorBoxText}>{historyError}</Text>
-            </View>
-          ) : historyRecords.length === 0 ? (
-            <View style={styles.stateBox}>
-              <Text style={styles.stateTitle}>Belum Ada Riwayat Simulasi</Text>
-              <Text style={[styles.stateText, { marginBottom: 0 }]}>
-                Permintaan simulasi yang Anda jalankan melalui tombol SOS di
-                atas akan tampil di sini.
-              </Text>
-            </View>
-          ) : (
-            historyRecords.map((item) => {
-              const meta = parseSOSSimulationMeta(item);
-              const pillStyle = getStatusPillStyle(item.status);
+      {/* BOTTOM SHEET 7: DETAIL KEJADIAN SOS (TERPISAH DARI KONFIGURASI SAAT INI) */}
+      <Modal
+        visible={detailRecord !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDetailRecord(null)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setDetailRecord(null)}
+        >
+          {detailRecord ? (
+            <Pressable
+              style={[
+                styles.sheetBox,
+                { paddingBottom: Math.max(insets.bottom + 18, 24) },
+              ]}
+              onPress={(e) => e.stopPropagation()}
+            >
+              <View style={styles.sheetHandle} />
+              <View style={styles.sheetHeader}>
+                <Text style={styles.sheetTitle}>Detail Kejadian SOS</Text>
+                <Pressable hitSlop={8} onPress={() => setDetailRecord(null)}>
+                  <Ionicons
+                    name="close"
+                    size={22}
+                    color={sosUserColors.primary}
+                  />
+                </Pressable>
+              </View>
 
-              return (
-                <View key={item.id} style={styles.historyCard}>
-                  <View style={styles.historyBadgeRow}>
-                    <View style={styles.demoBadge}>
-                      <Text style={styles.demoBadgeText}>SIMULASI</Text>
-                    </View>
-                    <View style={styles.targetBadge}>
-                      <Text style={styles.targetBadgeText}>
-                        {meta.channelLabel}
-                      </Text>
-                    </View>
-                    <View
-                      style={[
-                        styles.statusPill,
-                        {
-                          backgroundColor: pillStyle.bg,
-                          borderColor: pillStyle.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[styles.statusPillText, { color: pillStyle.text }]}
-                      >
-                        {getSOSSimulationStatusLabel(item.status)}
-                      </Text>
-                    </View>
+              <ScrollView showsVerticalScrollIndicator={false}>
+                <View style={styles.modalSummaryBox}>
+                  <View style={styles.summaryLine}>
+                    <Text style={styles.summaryLineLabel}>Waktu Kejadian</Text>
+                    <Text style={styles.summaryLineValue}>
+                      {formatDateTime(detailRecord.created_at)}
+                    </Text>
                   </View>
-
-                  <Text style={styles.historyTargetText}>
-                    Target: {item.family_member_name || 'Simulasi SOS'}
-                  </Text>
-                  <Text style={styles.historyMetaText}>
-                    Waktu: {formatDateTime(item.created_at)}
-                  </Text>
-                  {item.latitude !== null && item.longitude !== null ? (
-                    <Text style={styles.historyMetaText}>
-                      Koordinat Demo: {Number(item.latitude).toFixed(5)},{' '}
-                      {Number(item.longitude).toFixed(5)}
+                  <View style={styles.summaryLine}>
+                    <Text style={styles.summaryLineLabel}>Diaktifkan Oleh</Text>
+                    <Text style={styles.summaryLineValue}>
+                      {detailRecord.caller_name}
                     </Text>
-                  ) : (
-                    <Text style={styles.historyMetaText}>
-                      Lokasi: Tidak disertakan (alternatif simulasi)
+                  </View>
+                  <View style={styles.summaryLine}>
+                    <Text style={styles.summaryLineLabel}>
+                      Kontak Saat Kejadian
                     </Text>
-                  )}
-                  <Text style={[styles.historyNotesText, { marginTop: 4 }]}>
-                    {meta.cleanNotes}
-                  </Text>
-
-                  {item.responder_notes ? (
-                    <View style={styles.adminNoteBox}>
-                      <Text style={styles.adminNoteLabel}>
-                        CATATAN TINJAUAN ADMIN
+                    <Text style={styles.summaryLineValue}>
+                      {detailRecord.primary_contact_name ||
+                        detailRecord.family_member_name ||
+                        '-'}
+                    </Text>
+                  </View>
+                  <View style={styles.summaryLine}>
+                    <Text style={styles.summaryLineLabel}>Lokasi</Text>
+                    <Text style={styles.summaryLineValue}>
+                      {typeof detailRecord.latitude === 'number' &&
+                      typeof detailRecord.longitude === 'number'
+                        ? `${detailRecord.latitude.toFixed(5)}, ${detailRecord.longitude.toFixed(5)}`
+                        : detailRecord.location_address || 'Tidak dilampirkan'}
+                    </Text>
+                  </View>
+                  <View style={styles.summaryLine}>
+                    <Text style={styles.summaryLineLabel}>
+                      RS Tujuan (SIMULASI)
+                    </Text>
+                    <Text style={styles.summaryLineValue}>
+                      {detailRecord.selected_hospital_name ||
+                        detailRecord.dispatched_facility ||
+                        'Tidak dipilih (SIMULASI)'}
+                    </Text>
+                  </View>
+                  <View style={styles.summaryLine}>
+                    <Text style={styles.summaryLineLabel}>Status</Text>
+                    <Text style={styles.summaryLineValue}>
+                      {getSOSSimulationStatusLabel(detailRecord.status)}
+                      {detailRecord.is_test_mode ? ' (Mode Pengujian)' : ''}
+                    </Text>
+                  </View>
+                  {detailRecord.resolved_at ? (
+                    <View style={styles.summaryLine}>
+                      <Text style={styles.summaryLineLabel}>
+                        Waktu Diakhiri
                       </Text>
-                      <Text style={styles.adminNoteText}>
-                        {item.responder_notes}
+                      <Text style={styles.summaryLineValue}>
+                        {formatDateTime(detailRecord.resolved_at)}
                       </Text>
                     </View>
                   ) : null}
                 </View>
-              );
-            })
-          )}
-        </View>
-      </ScrollView>
 
-      {/* Modal 1: Konfirmasi Wajib Sebelum Memulai Alur Simulasi */}
-      <Modal
-        visible={isConfirmModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setIsConfirmModalVisible(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-              <Ionicons
-                name="shield-checkmark"
-                size={22}
-                color={sosUserColors.danger}
-              />
-              <View style={styles.demoBadge}>
-                <Text style={styles.demoBadgeText}>KONFIRMASI SIMULASI</Text>
-              </View>
-            </View>
-            <Text style={styles.modalTitle}>
-              Lanjutkan Alur Simulasi SOS?
-            </Text>
-            <Text style={styles.modalBody}>
-              Anda akan membuka pilihan jalur bantuan (Kontak Keluarga atau Cari
-              Ambulans) dalam mode simulasi pembelajaran. Tidak ada panggilan
-              telepon, SMS, atau permintaan bantuan darurat sungguhan yang akan
-              dikirim.
-            </Text>
-
-            <View style={styles.modalButtonRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Batalkan simulasi SOS"
-                style={styles.secondarySmallButton}
-                onPress={() => {
-                  cancelSosVibration();
-                  void triggerLightImpact();
-                  setIsConfirmModalVisible(false);
-                }}
-              >
-                <Text style={styles.secondarySmallButtonText}>Batal</Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Ya, lanjutkan simulasi SOS"
-                style={[
-                  styles.primarySmallButton,
-                  { backgroundColor: sosUserColors.danger },
-                ]}
-                onPress={handleConfirmSos}
-              >
-                <Text style={styles.primarySmallButtonText}>
-                  Ya, Lanjutkan Simulasi
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Modal 2: Hasil Simulasi (Jujur & Tidak Mengklaim Bantuan Nyata) */}
-      <Modal
-        visible={simulationResult !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setSimulationResult(null)}
-      >
-        <View style={styles.modalBackdrop}>
-          {simulationResult ? (() => {
-            const meta = parseSOSSimulationMeta(simulationResult.record);
-            return (
-              <View style={styles.modalCard}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                  <Ionicons
-                    name="checkmark-circle"
-                    size={24}
-                    color={sosUserColors.successText}
-                  />
-                  <View style={styles.demoBadge}>
-                    <Text style={styles.demoBadgeText}>HASIL SIMULASI</Text>
-                  </View>
-                </View>
-
-                <Text style={styles.modalTitle}>
-                  {meta.channel === 'family_contact'
-                    ? 'Simulasi Pemberitahuan Selesai'
-                    : 'Simulasi Panggilan Selesai'}
-                </Text>
-
-                <Text style={styles.modalBody}>
-                  {simulationResult.storageMessage}
-                </Text>
-
-                <View style={styles.modalSummaryBox}>
-                  <View style={styles.modalSummaryRow}>
-                    <Text style={styles.modalSummaryLabel}>Jalur Dipilih</Text>
-                    <Text style={styles.modalSummaryValue}>
-                      {meta.channelLabel}
+                {detailRecord.responder_notes ? (
+                  <View style={styles.modalSummaryBox}>
+                    <Text style={styles.fieldLabel}>Catatan Tinjauan Admin</Text>
+                    <Text style={styles.sectionSubtitle}>
+                      {detailRecord.responder_notes}
                     </Text>
                   </View>
-                  <View style={styles.modalSummaryRow}>
-                    <Text style={styles.modalSummaryLabel}>Target Simulasi</Text>
-                    <Text style={styles.modalSummaryValue}>
-                      {simulationResult.record.family_member_name || '-'}
-                    </Text>
-                  </View>
-                  <View style={styles.modalSummaryRow}>
-                    <Text style={styles.modalSummaryLabel}>Status Tercatat</Text>
-                    <Text style={styles.modalSummaryValue}>
-                      {getSOSSimulationStatusLabel(
-                        simulationResult.record.status
-                      )}
-                    </Text>
-                  </View>
-                  <View style={styles.modalSummaryRow}>
-                    <Text style={styles.modalSummaryLabel}>Lokasi Demo</Text>
-                    <Text style={styles.modalSummaryValue}>
-                      {simulationResult.record.latitude !== null &&
-                      simulationResult.record.longitude !== null
-                        ? `${Number(simulationResult.record.latitude).toFixed(5)}, ${Number(simulationResult.record.longitude).toFixed(5)}`
-                        : 'Tidak disertakan'}
-                    </Text>
-                  </View>
-                </View>
+                ) : null}
 
-                <View style={styles.modalDisclaimerBox}>
-                  <Text style={styles.modalDisclaimerText}>
-                    Pemberitahuan Penting: Ini adalah hasil simulasi di dalam
-                    aplikasi. Tidak ada panggilan yang tersambung, tidak ada
-                    pesan yang dikirim ke keluarga, dan tidak ada ambulans atau
-                    bantuan sungguhan yang dikirim.
+                <Text style={styles.fieldLabel}>Respons Keluarga</Text>
+                {Array.isArray(detailRecord.family_responses) &&
+                detailRecord.family_responses.length > 0 ? (
+                  detailRecord.family_responses.map((resp, idx) => (
+                    <View
+                      key={`${resp.user_id}-${idx}`}
+                      style={styles.responseItemBox}
+                    >
+                      <Text style={styles.responseName}>
+                        {resp.responder_name} •{' '}
+                        {formatDateTime(resp.responded_at)}
+                      </Text>
+                      <Text style={styles.responseNote}>{resp.note}</Text>
+                    </View>
+                  ))
+                ) : (
+                  <Text style={[styles.sectionSubtitle, { marginBottom: 12 }]}>
+                    Belum ada konfirmasi respons dari anggota keluarga.
                   </Text>
-                </View>
+                )}
 
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Tutup hasil simulasi"
-                  style={styles.primarySmallButton}
-                  onPress={() => {
-                    void triggerLightImpact();
-                    setSimulationResult(null);
-                  }}
-                >
-                  <Text style={styles.primarySmallButtonText}>
-                    Tutup Layar Simulasi
-                  </Text>
-                </Pressable>
-              </View>
-            );
-          })() : null}
-        </View>
+                {detailRecord.status === 'active' ||
+                detailRecord.status === 'responding' ? (
+                  <View style={{ gap: 8, marginTop: 8 }}>
+                    <Pressable
+                      style={styles.navyPrimaryBtn}
+                      onPress={() => {
+                        void handleAcknowledgeSos(detailRecord);
+                      }}
+                    >
+                      <Ionicons
+                        name="checkmark-done-outline"
+                        size={17}
+                        color="#FFFFFF"
+                      />
+                      <Text style={styles.navyPrimaryBtnText}>
+                        Catat Respons Keluarga
+                      </Text>
+                    </Pressable>
+
+                    {detailRecord.user_id === activeUserId ? (
+                      <View style={styles.detailActionsRow}>
+                        <Pressable
+                          style={styles.detailResolveBtn}
+                          onPress={() => {
+                            void handleResolveOrCancelSos(
+                              detailRecord,
+                              'resolved'
+                            );
+                          }}
+                        >
+                          <Text style={styles.detailResolveBtnText}>
+                            Selesaikan SOS
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          style={styles.detailCancelBtn}
+                          onPress={() => {
+                            void handleResolveOrCancelSos(
+                              detailRecord,
+                              'cancelled'
+                            );
+                          }}
+                        >
+                          <Text style={styles.detailCancelBtnText}>
+                            Batalkan
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+              </ScrollView>
+            </Pressable>
+          ) : null}
+        </Pressable>
       </Modal>
     </View>
   );

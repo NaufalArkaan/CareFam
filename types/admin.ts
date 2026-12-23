@@ -282,6 +282,13 @@ export interface UpdateReportStatusParams {
 export type SOSEmergencyType = 'medis' | 'lansia' | 'kecelakaan' | 'anak' | 'lainnya';
 export type SOSStatus = 'active' | 'responding' | 'resolved' | 'cancelled';
 
+export interface SOSFamilyResponse {
+  user_id: string;
+  responder_name: string;
+  note: string;
+  responded_at: string;
+}
+
 export interface SOSRequest {
   id: string;
   user_id: string | null;
@@ -299,6 +306,61 @@ export interface SOSRequest {
   resolved_at: string | null;
   created_at: string;
   updated_at: string;
+  // Kolom perluasan non-destructive Migration 08
+  is_test_mode?: boolean;
+  selected_hospital_id?: string | null;
+  selected_hospital_name?: string | null;
+  primary_contact_name?: string | null;
+  notified_family_count?: number;
+  notified_user_ids?: string[];
+  family_responses?: SOSFamilyResponse[];
+  hidden_by_user_at?: string | null;
+}
+
+export interface EndSOSEventResult {
+  record: SOSRequest | null;
+  notifiedFamilyCount: number;
+  familyNoticeMessage: string;
+}
+
+export interface UserSosSettings {
+  primaryContactMemberId: string | null;
+  recipientMemberIds: string[];
+  selectedHospitalId: string | null;
+  sosNotificationsConsent: boolean;
+  isTestMode: boolean;
+}
+
+export interface FamilySosRecipientStatus {
+  memberId: string;
+  linkedUserId: string | null;
+  hasVerifiedAccount: boolean;
+  hasConsent: boolean;
+  hasPushToken: boolean;
+  isEligibleForPush: boolean;
+}
+
+export interface CreateSOSEventParams {
+  primaryContactName: string | null;
+  primaryContactRelation?: string | null;
+  recipientMemberIds: string[];
+  selectedHospitalId: string | null;
+  selectedHospitalName: string | null;
+  emergencyType: SOSEmergencyType;
+  userNotes?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  locationAccuracy?: number | null;
+  locationUsed: boolean;
+  isTestMode: boolean;
+}
+
+export interface CreateSOSEventResult {
+  record: SOSRequest;
+  savedToSupabase: boolean;
+  storageMessage: string;
+  pushDispatchedCount: number;
+  pushStatusMessage: string;
 }
 
 export interface SOSQueryOptions {

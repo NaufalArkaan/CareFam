@@ -300,14 +300,14 @@ export default function UserEducationDetailScreen() {
           ))}
         </View>
 
-        {/* Kotak Penafian / Catatan Medis Resmi */}
+        {/* Kotak Penafian / Disclaimer Medis Resmi CareFam */}
         <View style={styles.disclaimerBox}>
           <View style={styles.disclaimerHeader}>
             <Ionicons name="shield-checkmark" size={18} color="#92400E" />
             <Text style={styles.disclaimerTitle}>Catatan Medis & Etika CareFam</Text>
           </View>
           <Text style={styles.disclaimerText}>
-            Informasi kesehatan ini diterbitkan sebagai panduan edukatif keluarga dan tidak menggantikan pemeriksaan langsung, diagnosis, serta resep terapi dari dokter spesialis. Hubungi faskes atau layanan darurat apabila terdapat perburukan gejala klinis.
+            CareFam adalah pendamping informasi dan bukan pengganti saran tenaga kesehatan. Informasi kesehatan ini diterbitkan sebagai panduan edukatif keluarga dan tidak menggantikan pemeriksaan langsung, diagnosis, serta resep terapi dari dokter spesialis. Hubungi faskes atau layanan darurat apabila terdapat perburukan gejala klinis.
           </Text>
         </View>
 

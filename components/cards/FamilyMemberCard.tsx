@@ -1,15 +1,24 @@
+import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
-import { View, Text, Pressable } from 'react-native';
-import { FamilyMember } from '../../types';
-import { styles } from '../../styles/family.styles';
+import { Pressable, Text, View } from 'react-native';
+import { familyColors, styles } from '../../styles/family.styles';
+import type { FamilyMember } from '../../types';
 
 export interface FamilyMemberCardProps {
   member: FamilyMember;
   isSelected: boolean;
   onSelect: (id: string) => void;
-  onViewDetail?: (id: string) => void;
+  onViewDetail: (id: string) => void;
   onEdit?: (id: string) => void;
   onDelete?: (id: string) => void;
+  onOpenActions?: (member: FamilyMember) => void;
+}
+
+function getMemberInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'CF';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
 export const FamilyMemberCard: React.FC<FamilyMemberCardProps> = ({
@@ -17,96 +26,73 @@ export const FamilyMemberCard: React.FC<FamilyMemberCardProps> = ({
   isSelected,
   onSelect,
   onViewDetail,
-  onEdit,
-  onDelete,
+  onOpenActions,
 }) => {
   return (
-    <View style={[styles.card, isSelected && styles.cardSelected]}>
-      {/* Header Kartu: Nama, Hubungan, dan Status Pilihan */}
-      <View style={styles.cardHeader}>
-        <View style={styles.cardTitleContainer}>
-          <Text style={styles.memberName}>{member.name}</Text>
-          <View style={styles.memberRelationBadge}>
-            <Text style={styles.memberRelationText}>{member.relationship}</Text>
-          </View>
-        </View>
-
-        {isSelected ? (
-          <View style={styles.selectedBadge}>
-            <Text style={styles.selectedBadgeText}>Dipantau</Text>
-          </View>
-        ) : null}
-      </View>
-
-      {/* Detail Informasi Anggota */}
-      <View style={styles.detailsContainer}>
-        <View style={styles.detailRow}>
-          <Text style={styles.detailIcon}>📅</Text>
-          <Text style={styles.detailLabel}>Tanggal Lahir</Text>
-          <Text style={styles.detailValue}>{member.birthDate}</Text>
-        </View>
-
-        {member.emergencyContact ? (
-          <View style={styles.detailRow}>
-            <Text style={styles.detailIcon}>📞</Text>
-            <Text style={styles.detailLabel}>Kontak Darurat</Text>
-            <Text style={styles.detailValue}>{member.emergencyContact}</Text>
-          </View>
-        ) : null}
-      </View>
-
-      {/* Aksi Pemilihan Profil, Edit, Hapus, & Detail */}
-      <View style={styles.cardFooter}>
-        <View style={styles.cardActionGroup}>
-          {onViewDetail ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Lihat detail ${member.name}`}
-              style={styles.detailButton}
-              onPress={() => onViewDetail(member.id)}
-            >
-              <Text style={styles.detailButtonText}>Detail Profil →</Text>
-            </Pressable>
-          ) : null}
-
-          {onEdit ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Edit data ${member.name}`}
-              style={styles.editButton}
-              onPress={() => onEdit(member.id)}
-            >
-              <Text style={styles.editButtonText}>✏️ Edit</Text>
-            </Pressable>
-          ) : null}
-
-          {onDelete ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Hapus ${member.name} dari daftar keluarga`}
-              style={styles.deleteButton}
-              onPress={() => onDelete(member.id)}
-            >
-              <Text style={styles.deleteButtonText}>🗑️ Hapus</Text>
-            </Pressable>
-          ) : null}
-        </View>
-
-        {isSelected ? (
-          <View style={styles.activeIndicator}>
-            <Text style={styles.activeIndicatorText}>✓ Profil Aktif Dipantau</Text>
-          </View>
-        ) : (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Pilih ${member.name} untuk dipantau`}
-            style={styles.selectButton}
-            onPress={() => onSelect(member.id)}
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Lihat detail profil ${member.name}`}
+      onPress={() => onViewDetail(member.id)}
+      style={({ pressed }) => [
+        styles.memberRowCard,
+        isSelected && styles.memberRowCardMonitored,
+        pressed && { opacity: 0.9 },
+      ]}
+    >
+      <View style={styles.memberRowLeft}>
+        <View
+          style={[
+            styles.memberAvatar,
+            isSelected && styles.memberAvatarMonitored,
+          ]}
+        >
+          <Text
+            style={[
+              styles.memberAvatarText,
+              isSelected && styles.memberAvatarTextMonitored,
+            ]}
           >
-            <Text style={styles.selectButtonText}>Pilih untuk Dipantau</Text>
-          </Pressable>
-        )}
+            {getMemberInitials(member.name)}
+          </Text>
+        </View>
+
+        <View style={styles.memberInfoCol}>
+          <View style={styles.memberNameRow}>
+            <Text style={styles.memberNameText} numberOfLines={1}>
+              {member.name}
+            </Text>
+            {isSelected ? (
+              <View style={styles.monitoredStatusBadge}>
+                <Text style={styles.monitoredStatusBadgeText}>Dipantau</Text>
+              </View>
+            ) : null}
+          </View>
+          <Text style={styles.memberRelationText} numberOfLines={1}>
+            {member.relationship}
+          </Text>
+        </View>
       </View>
-    </View>
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Menu tindakan untuk ${member.name}`}
+        hitSlop={6}
+        onPress={(e) => {
+          e.stopPropagation();
+          if (onOpenActions) {
+            onOpenActions(member);
+          } else {
+            onSelect(member.id);
+          }
+        }}
+        style={styles.moreActionBtn}
+      >
+        <Ionicons
+          name="ellipsis-horizontal"
+          size={18}
+          color={familyColors.primary}
+        />
+      </Pressable>
+    </Pressable>
   );
 };

@@ -53,6 +53,9 @@ export interface AdminStat {
 // ===== Anggota Keluarga (Modul 2 & 4) =====
 export interface FamilyMember {
   id: string;
+  familyId?: string;
+  /** ID akun CareFam yang tertaut & terverifikasi (null jika hanya profil biasa) */
+  userId?: string | null;
   name: string;
   birthDate: string;
   relationship: string;
@@ -67,4 +70,7 @@ export * from './weather';
 
 // ===== Modul Administrator & Fasilitas Kesehatan =====
 export * from './admin';
+
+// ===== Modul Pengingat Kesehatan & Smart Daily Reminder =====
+export * from './healthReminder';
 

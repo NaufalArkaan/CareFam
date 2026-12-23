@@ -1,5 +1,6 @@
 // RUBRIK: Modul 3 — Asynchronous Programming (Naufal: async/await, Syahrial: Promise .then())
 
+import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useState, useCallback } from 'react';
 import {
   View,
@@ -10,7 +11,10 @@ import {
 } from 'react-native';
 import { loadCurrentWeather } from '../../services/weatherAsync';
 import { getWeatherWithPromise } from '../../services/weatherPromise';
-import { getWeatherDescription, getWeatherIcon } from '../../utils/weather';
+import {
+  getWeatherDescription,
+  getWeatherIoniconName,
+} from '../../utils/weather';
 import type { WeatherData } from '../../types';
 import { colors, spacing, radius, typography } from '../../constants/theme';
 
@@ -20,30 +24,58 @@ export interface WeatherCardProps {
    * tanpa double fetch otomatis.
    */
   onCustomFetch?: () => Promise<WeatherData>;
+  /**
+   * Mode terkontrol (single source of truth bersama Header Beranda):
+   * bila `embedded` atau `weatherData !== undefined`, komponen menggunakan data dari parent.
+   */
+  weatherData?: WeatherData | null;
+  isLoadingOverride?: boolean;
+  errorMessageOverride?: string | null;
+  lastUpdatedOverride?: string | null;
+  locationTitle?: string;
+  locationSubtitle?: string;
+  onRefreshOverride?: () => void;
+  /** Tampilan flat tanpa border/card luar saat ditampilkan di dalam bottom sheet */
+  embedded?: boolean;
 }
 
-export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
-  const [weather, setWeather] = useState<WeatherData | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+export const WeatherCard: React.FC<WeatherCardProps> = ({
+  onCustomFetch,
+  weatherData,
+  isLoadingOverride,
+  errorMessageOverride,
+  lastUpdatedOverride,
+  locationTitle,
+  locationSubtitle,
+  onRefreshOverride,
+  embedded = false,
+}) => {
+  const isControlled =
+    embedded ||
+    weatherData !== undefined ||
+    onRefreshOverride !== undefined;
 
-  /**
-   * RUBRIK Naufal (CHECKPOINT 2 & 4): Custom Async Function handler dengan async/await,
-   * digunakan untuk pemuatan awal (initial load) saat komponen dimuat.
-   */
+  const [internalWeather, setInternalWeather] = useState<WeatherData | null>(
+    null
+  );
+  const [internalLoading, setInternalLoading] = useState<boolean>(!isControlled);
+  const [internalError, setInternalError] = useState<string | null>(null);
+  const [internalLastUpdated, setInternalLastUpdated] = useState<string | null>(
+    null
+  );
+
   const handleInitialLoad = useCallback(async () => {
-    setIsLoading(true);
-    setErrorMessage(null);
+    setInternalLoading(true);
+    setInternalError(null);
 
     try {
       const data: WeatherData = onCustomFetch
         ? await onCustomFetch()
         : await loadCurrentWeather();
 
-      setWeather(data);
+      setInternalWeather(data);
       const now = new Date();
-      setLastUpdated(
+      setInternalLastUpdated(
         `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`
       );
     } catch (err: unknown) {
@@ -51,23 +83,20 @@ export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
         err instanceof Error
           ? err.message
           : 'Gagal terhubung ke layanan cuaca. Periksa koneksi internet Anda.';
-      setErrorMessage(message);
+      setInternalError(message);
     } finally {
-      setIsLoading(false);
+      setInternalLoading(false);
     }
   }, [onCustomFetch]);
 
-  /**
-   * RUBRIK Syahrial (CHECKPOINT 3 & 4): Promise handler dengan .then(), .catch(), dan .finally()
-   *
-   * Digunakan saat user menekan tombol "Perbarui Cuaca" (Refresh) atau "Coba Lagi".
-   * - .then(): menerima nilai yang dihasilkan oleh resolve() dari Promise dan memperbarui UI.
-   * - .catch(): menangkap error yang dikirimkan oleh reject() saat terjadi kegagalan.
-   * - .finally(): selalu dieksekusi di akhir untuk memastikan indikator loading dimatikan.
-   */
   const handleRefreshWithPromise = useCallback(() => {
-    setIsLoading(true);
-    setErrorMessage(null);
+    if (onRefreshOverride) {
+      onRefreshOverride();
+      return;
+    }
+
+    setInternalLoading(true);
+    setInternalError(null);
 
     const promiseSource = onCustomFetch
       ? onCustomFetch()
@@ -75,29 +104,29 @@ export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
 
     promiseSource
       .then((data: WeatherData) => {
-        // Alur sukses: .then menerima nilai data yang dikirimkan resolve(data)
-        setWeather(data);
+        setInternalWeather(data);
         const now = new Date();
-        setLastUpdated(
+        setInternalLastUpdated(
           `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`
         );
       })
       .catch((err: unknown) => {
-        // Alur error: .catch menerima objek error yang diteruskan reject(error)
         const message =
           err instanceof Error
             ? err.message
             : 'Gagal terhubung ke layanan cuaca. Periksa koneksi internet Anda.';
-        setErrorMessage(message);
+        setInternalError(message);
       })
       .finally(() => {
-        // Alur finalisasi: .finally selalu mengakhiri state loading
-        setIsLoading(false);
+        setInternalLoading(false);
       });
-  }, [onCustomFetch]);
+  }, [onCustomFetch, onRefreshOverride]);
 
-  // CHECKPOINT 4: Pemuatan awal tunggal saat mount menggunakan custom async function (mencegah loop request)
   useEffect(() => {
+    if (isControlled) {
+      return;
+    }
+
     let isMounted = true;
 
     async function initialLoad() {
@@ -111,37 +140,56 @@ export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
     return () => {
       isMounted = false;
     };
-  }, [handleInitialLoad]);
+  }, [handleInitialLoad, isControlled]);
+
+  const weather = isControlled ? (weatherData ?? null) : internalWeather;
+  const isLoading = isControlled ? Boolean(isLoadingOverride) : internalLoading;
+  const errorMessage = isControlled
+    ? (errorMessageOverride ?? null)
+    : internalError;
+  const lastUpdated = isControlled
+    ? (lastUpdatedOverride ?? null)
+    : internalLastUpdated;
+
+  const resolvedLocationTitle = locationTitle || 'Lokasi Anda';
+  const resolvedLocationSubtitle =
+    locationSubtitle || 'Informasi cuaca terkini';
 
   return (
-    <View style={styles.cardContainer}>
-      {/* Header Kartu Cuaca */}
-      <View style={styles.headerRow}>
+    <View style={embedded ? styles.embeddedContainer : styles.cardContainer}>
+      {/* Lokasi Lengkap & Waktu Pembaruan */}
+      <View style={[styles.headerRow, embedded && styles.embeddedHeaderRow]}>
         <View style={styles.locationContainer}>
-          <Text style={styles.locationPin}>📍</Text>
-          <View>
-            <Text style={styles.cityText}>Malang, Jawa Timur</Text>
-            <Text style={styles.subtitleText}>Informasi Cuaca Terkini</Text>
+          <View style={styles.locationIconBadge}>
+            <Ionicons name="location-outline" size={16} color="#3878B8" />
+          </View>
+          <View style={styles.locationTextWrap}>
+            <Text style={styles.cityText} numberOfLines={2}>
+              {resolvedLocationTitle}
+            </Text>
+            <Text style={styles.subtitleText} numberOfLines={2}>
+              {resolvedLocationSubtitle}
+            </Text>
           </View>
         </View>
 
         {lastUpdated && !isLoading && !errorMessage ? (
-          <Text style={styles.timeBadge}>{lastUpdated} WIB</Text>
+          <Text style={styles.timeBadge}>{lastUpdated}</Text>
         ) : null}
       </View>
 
       {/* State 1: LOADING */}
       {isLoading ? (
         <View style={styles.loadingContainer}>
-          <ActivityIndicator size="small" color={colors.primary} />
-          <Text style={styles.loadingText}>Mengambil data cuaca Open-Meteo...</Text>
+          <ActivityIndicator size="small" color="#3878B8" />
+          <Text style={styles.loadingText}>Mengambil data cuaca terkini...</Text>
         </View>
       ) : null}
 
       {/* State 2: ERROR */}
       {!isLoading && errorMessage ? (
         <View style={styles.errorContainer}>
-          <Text style={styles.errorIcon}>⚠️</Text>
+          <Ionicons name="cloud-offline-outline" size={24} color="#DC2626" />
           <Text style={styles.errorTitle}>Gagal Memuat Cuaca</Text>
           <Text style={styles.errorMessage}>{errorMessage}</Text>
 
@@ -150,7 +198,7 @@ export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
             accessibilityLabel="Coba Lagi"
             style={({ pressed }) => [
               styles.retryButton,
-              { opacity: pressed ? 0.8 : 1.0 },
+              { opacity: pressed ? 0.85 : 1.0 },
             ]}
             onPress={handleRefreshWithPromise}
           >
@@ -163,31 +211,40 @@ export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
       {!isLoading && !errorMessage && weather ? (
         <View style={styles.contentContainer}>
           <View style={styles.mainWeatherRow}>
-            <View>
-              <Text style={styles.temperatureText}>
-                {Math.round(weather.temperature)}°C
-              </Text>
-              <Text style={styles.conditionText}>
-                {getWeatherIcon(weather.weatherCode)}{' '}
-                {getWeatherDescription(weather.weatherCode)}
-              </Text>
-            </View>
-
-            <View style={styles.metricsBox}>
-              <View style={styles.metricItem}>
-                <Text style={styles.metricLabel}>Terasa Seperti</Text>
-                <Text style={styles.metricValue}>
-                  {Math.round(weather.apparentTemperature)}°C
-                </Text>
+            <View style={styles.tempGroup}>
+              <View style={styles.weatherIconCircle}>
+                <Ionicons
+                  name={getWeatherIoniconName(weather.weatherCode)}
+                  size={28}
+                  color="#3878B8"
+                />
               </View>
-              <View style={styles.metricItem}>
-                <Text style={styles.metricLabel}>Kelembapan</Text>
-                <Text style={styles.metricValue}>{weather.relativeHumidity}%</Text>
+              <View>
+                <Text style={styles.temperatureText}>
+                  {Math.round(weather.temperature)}°C
+                </Text>
+                <Text style={styles.conditionText}>
+                  {getWeatherDescription(weather.weatherCode)}
+                </Text>
               </View>
             </View>
           </View>
 
-          {/* Tombol Perbarui Cuaca (Refresh) - Menjalankan alur Promise .then() Syahrial */}
+          <View style={styles.metricsRow}>
+            <View style={styles.metricTile}>
+              <Ionicons name="thermometer-outline" size={16} color="#3878B8" />
+              <Text style={styles.metricLabel}>Terasa Seperti</Text>
+              <Text style={styles.metricValue}>
+                {Math.round(weather.apparentTemperature)}°C
+              </Text>
+            </View>
+            <View style={styles.metricTile}>
+              <Ionicons name="water-outline" size={16} color="#3878B8" />
+              <Text style={styles.metricLabel}>Kelembapan</Text>
+              <Text style={styles.metricValue}>{weather.relativeHumidity}%</Text>
+            </View>
+          </View>
+
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Perbarui Data Cuaca"
@@ -197,7 +254,8 @@ export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
             ]}
             onPress={handleRefreshWithPromise}
           >
-            <Text style={styles.refreshButtonText}>🔄 Perbarui Cuaca</Text>
+            <Ionicons name="refresh-outline" size={16} color="#FFFFFF" />
+            <Text style={styles.refreshButtonText}>Perbarui Cuaca</Text>
           </Pressable>
         </View>
       ) : null}
@@ -208,51 +266,66 @@ export const WeatherCard: React.FC<WeatherCardProps> = ({ onCustomFetch }) => {
 const styles = StyleSheet.create({
   cardContainer: {
     backgroundColor: colors.surface,
-    borderRadius: radius.md,
+    borderRadius: 20,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: '#E4EEF8',
     padding: spacing.md,
     marginBottom: spacing.md,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-    elevation: 1,
+  },
+  embeddedContainer: {
+    backgroundColor: 'transparent',
   },
   headerRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    paddingBottom: spacing.xs,
+    alignItems: 'flex-start',
+    gap: 10,
+    marginBottom: 14,
+  },
+  embeddedHeaderRow: {
+    marginBottom: 16,
   },
   locationContainer: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
+    flex: 1,
+    minWidth: 0,
+    gap: 10,
   },
-  locationPin: {
-    fontSize: 20,
-    marginRight: spacing.xs,
+  locationIconBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 11,
+    backgroundColor: '#EDF4FC',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  locationTextWrap: {
+    flex: 1,
+    minWidth: 0,
   },
   cityText: {
-    fontSize: typography.body,
+    fontSize: 15,
     fontWeight: '700',
-    color: colors.text,
+    color: '#0B2039',
+    lineHeight: 20,
   },
   subtitleText: {
-    fontSize: typography.caption - 2,
-    color: colors.muted,
+    fontSize: 12.5,
+    color: '#53687E',
+    marginTop: 2,
+    lineHeight: 17,
   },
   timeBadge: {
-    fontSize: typography.caption - 2,
-    color: colors.primary,
-    fontWeight: '600',
-    backgroundColor: colors.background,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
+    fontSize: 11.5,
+    color: '#3878B8',
+    fontWeight: '700',
+    backgroundColor: '#EDF4FC',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
     borderRadius: radius.full,
+    flexShrink: 0,
   },
   loadingContainer: {
     paddingVertical: spacing.lg,
@@ -261,98 +334,107 @@ const styles = StyleSheet.create({
   },
   loadingText: {
     marginTop: spacing.sm,
-    fontSize: typography.caption,
-    color: colors.muted,
+    fontSize: 13,
+    color: '#53687E',
   },
   errorContainer: {
     paddingVertical: spacing.md,
     alignItems: 'center',
-    backgroundColor: '#FDF2F2',
-    borderRadius: radius.sm,
+    backgroundColor: '#FEF2F2',
+    borderRadius: 16,
     paddingHorizontal: spacing.md,
-  },
-  errorIcon: {
-    fontSize: 24,
-    marginBottom: spacing.xs,
+    gap: 6,
   },
   errorTitle: {
-    fontSize: typography.body,
-    fontWeight: '600',
-    color: '#D32F2F',
-    marginBottom: 2,
+    fontSize: 14.5,
+    fontWeight: '700',
+    color: '#DC2626',
   },
   errorMessage: {
-    fontSize: typography.caption,
-    color: colors.text,
+    fontSize: 12.5,
+    color: '#53687E',
     textAlign: 'center',
-    marginBottom: spacing.sm,
+    lineHeight: 18,
+    marginBottom: 4,
   },
   retryButton: {
-    backgroundColor: colors.primary,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
-    borderRadius: radius.sm,
+    backgroundColor: '#0B2039',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 14,
   },
   retryButtonText: {
-    color: colors.surface,
-    fontSize: typography.caption,
-    fontWeight: '600',
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
   },
   contentContainer: {
-    paddingTop: spacing.xs,
+    gap: 14,
   },
   mainWeatherRow: {
+    backgroundColor: '#EEF5FD',
+    borderRadius: 18,
+    padding: 16,
+  },
+  tempGroup: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: spacing.md,
+    gap: 14,
+  },
+  weatherIconCircle: {
+    width: 52,
+    height: 52,
+    borderRadius: 16,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   temperatureText: {
-    fontSize: 32,
+    fontSize: 30,
     fontWeight: '800',
-    color: colors.primary,
-    letterSpacing: -0.5,
+    color: '#0B2039',
+    letterSpacing: -0.6,
   },
   conditionText: {
-    fontSize: typography.caption,
+    fontSize: 13.5,
     fontWeight: '600',
-    color: colors.text,
-    marginTop: 2,
+    color: '#3878B8',
+    marginTop: 1,
   },
-  metricsBox: {
-    backgroundColor: colors.background,
-    borderRadius: radius.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
+  metricsRow: {
+    flexDirection: 'row',
+    gap: 10,
   },
-  metricItem: {
-    marginVertical: 2,
+  metricTile: {
+    flex: 1,
+    backgroundColor: '#F5F7FA',
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 4,
   },
   metricLabel: {
-    fontSize: typography.caption - 2,
-    color: colors.muted,
+    fontSize: 11.5,
+    color: '#53687E',
+    fontWeight: '500',
   },
   metricValue: {
-    fontSize: typography.caption,
+    fontSize: typography.body,
     fontWeight: '700',
-    color: colors.text,
+    color: '#0B2039',
   },
   refreshButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.background,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingVertical: spacing.xs + 2,
-    borderRadius: radius.sm,
+    gap: 8,
+    backgroundColor: '#0B2039',
+    paddingVertical: 13,
+    borderRadius: 16,
   },
   refreshButtonText: {
-    fontSize: typography.caption,
-    fontWeight: '600',
-    color: colors.primary,
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
 });
-

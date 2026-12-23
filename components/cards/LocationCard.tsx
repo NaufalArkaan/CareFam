@@ -1,5 +1,7 @@
 // RUBRIK: Modul 5 — Native Device Access: Expo Location / GPS (Naufal)
 
+import { Ionicons } from '@expo/vector-icons';
+import * as Location from 'expo-location';
 import React from 'react';
 import {
   ActivityIndicator,
@@ -8,13 +10,23 @@ import {
   Text,
   View,
 } from 'react-native';
-import * as Location from 'expo-location';
 import { colors, radius, spacing, typography } from '../../constants/theme';
 import {
   getPermissionStatusLabel,
   useCurrentLocation,
 } from '../../hooks/useCurrentLocation';
 import { PrimaryButton } from '../common/PrimaryButton';
+
+export interface LocationCardProps {
+  /** Mode terkontrol (single source of truth bersama Header & Bottom Sheet Cuaca) */
+  locationOverride?: Location.LocationObject | null;
+  permissionStatusOverride?: Location.PermissionStatus | null;
+  isLoadingOverride?: boolean;
+  errorMessageOverride?: string | null;
+  onFetchLocationOverride?: () => void;
+  /** Mode compact/flat untuk ditampilkan di dalam collapsible Detail Lokasi */
+  embedded?: boolean;
+}
 
 /**
  * Memformat timestamp milidetik dari LocationObject menjadi jam lokal (HH:MM:SS).
@@ -34,30 +46,54 @@ function formatLocationTimestamp(timestamp: number): string {
  * - Status foreground permission (Belum Diminta / Diizinkan / Ditolak)
  * - Conditional rendering saat lokasi masih null
  * - Koordinat latitude, longitude, dan accuracy (meter jika tersedia)
- * - State loading, error, tombol Ambil Lokasi Saya, Ambil Ulang, dan Coba Lagi
+ * - Waktu pembaruan lokasi (HH:MM:SS)
+ * - State loading, error, tombol Ambil Lokasi Saya, Ambil Ulang Lokasi, dan Coba Lagi
  */
-export const LocationCard: React.FC = () => {
-  const {
-    location,
-    permissionStatus,
-    isLoading,
-    errorMessage,
-    fetchCurrentLocation,
-  } = useCurrentLocation();
+export const LocationCard: React.FC<LocationCardProps> = ({
+  locationOverride,
+  permissionStatusOverride,
+  isLoadingOverride,
+  errorMessageOverride,
+  onFetchLocationOverride,
+  embedded = false,
+}) => {
+  const internal = useCurrentLocation();
+
+  const isControlled =
+    embedded ||
+    locationOverride !== undefined ||
+    permissionStatusOverride !== undefined ||
+    onFetchLocationOverride !== undefined;
+
+  const location = isControlled ? (locationOverride ?? null) : internal.location;
+  const permissionStatus = isControlled
+    ? (permissionStatusOverride ?? null)
+    : internal.permissionStatus;
+  const isLoading = isControlled ? Boolean(isLoadingOverride) : internal.isLoading;
+  const errorMessage = isControlled
+    ? (errorMessageOverride ?? null)
+    : internal.errorMessage;
+  const fetchCurrentLocation = onFetchLocationOverride ?? internal.fetchCurrentLocation;
 
   const statusLabel = getPermissionStatusLabel(permissionStatus);
   const isGranted = permissionStatus === Location.PermissionStatus.GRANTED;
   const isDenied = permissionStatus === Location.PermissionStatus.DENIED;
 
   return (
-    <View style={styles.cardContainer}>
-      {/* Header Kartu Lokasi */}
-      <View style={styles.headerRow}>
+    <View style={embedded ? styles.embeddedContainer : styles.cardContainer}>
+      {/* Baris Status Izin Lokasi */}
+      <View style={[styles.headerRow, embedded && styles.embeddedHeaderRow]}>
         <View style={styles.titleRow}>
-          <Text style={styles.pinIcon}>📍</Text>
-          <View>
-            <Text style={styles.titleText}>Lokasi Saya (GPS)</Text>
-            <Text style={styles.subtitleText}>Akses lokasi foreground manual</Text>
+          <View style={styles.iconBadge}>
+            <Ionicons name="navigate-outline" size={15} color="#3878B8" />
+          </View>
+          <View style={styles.titleTextWrap}>
+            <Text style={styles.titleText}>Status Izin GPS</Text>
+            {!embedded ? (
+              <Text style={styles.subtitleText}>
+                Akses lokasi foreground manual
+              </Text>
+            ) : null}
           </View>
         </View>
 
@@ -83,9 +119,9 @@ export const LocationCard: React.FC = () => {
       {/* State 1: LOADING */}
       {isLoading ? (
         <View style={styles.loadingContainer}>
-          <ActivityIndicator size="small" color={colors.primary} />
+          <ActivityIndicator size="small" color="#3878B8" />
           <Text style={styles.loadingText}>
-            Meminta izin dan mengambil koordinat GPS...
+            Memperbarui koordinat GPS dan cuaca...
           </Text>
         </View>
       ) : null}
@@ -93,7 +129,7 @@ export const LocationCard: React.FC = () => {
       {/* State 2: ERROR / PERMISSION DITOLAK */}
       {!isLoading && errorMessage ? (
         <View style={styles.errorContainer}>
-          <Text style={styles.errorIcon}>⚠️</Text>
+          <Ionicons name="alert-circle-outline" size={20} color="#DC2626" />
           <Text style={styles.errorTitle}>Lokasi Tidak Dapat Diambil</Text>
           <Text style={styles.errorMessage}>{errorMessage}</Text>
 
@@ -116,7 +152,7 @@ export const LocationCard: React.FC = () => {
         <View style={styles.emptyStateBox}>
           <Text style={styles.emptyStateText}>
             Koordinat lokasi belum diambil. Tekan tombol di bawah untuk meminta
-            izin lokasi foreground dan melihat posisi perangkat Anda saat ini.
+            izin lokasi foreground dan menyinkronkan lokasi serta cuaca.
           </Text>
         </View>
       ) : null}
@@ -127,49 +163,77 @@ export const LocationCard: React.FC = () => {
           <View style={styles.coordsGrid}>
             <View style={styles.coordItem}>
               <Text style={styles.coordLabel}>Latitude</Text>
-              <Text style={styles.coordValue}>
+              <Text style={styles.coordValue} numberOfLines={1}>
                 {location.coords.latitude.toFixed(6)}
               </Text>
             </View>
 
             <View style={styles.coordItem}>
               <Text style={styles.coordLabel}>Longitude</Text>
-              <Text style={styles.coordValue}>
+              <Text style={styles.coordValue} numberOfLines={1}>
                 {location.coords.longitude.toFixed(6)}
               </Text>
             </View>
           </View>
 
           <View style={styles.accuracyRow}>
-            <View>
-              <Text style={styles.coordLabel}>Akurasi (Accuracy)</Text>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.coordLabel}>Akurasi GPS</Text>
               <Text style={styles.accuracyValue}>
                 {location.coords.accuracy !== null
                   ? `±${Math.round(location.coords.accuracy)} meter`
                   : 'Tidak tersedia'}
               </Text>
             </View>
-            <Text style={styles.timestampText}>
-              Diperbarui {formatLocationTimestamp(location.timestamp)}
-            </Text>
+            <View style={styles.timestampCol}>
+              <Text style={styles.coordLabel}>Diperbarui</Text>
+              <Text style={styles.timestampText}>
+                {formatLocationTimestamp(location.timestamp)}
+              </Text>
+            </View>
           </View>
         </View>
       ) : null}
 
       {/* Tombol Aksi Utama (Manual Trigger, Non-Polling) */}
       {!errorMessage || isLoading ? (
-        <PrimaryButton
-          label={
-            isLoading
-              ? 'Mengambil Lokasi...'
-              : location !== null
-                ? 'Ambil Ulang Lokasi'
-                : 'Ambil Lokasi Saya'
-          }
-          disabled={isLoading}
-          onPress={fetchCurrentLocation}
-          style={[styles.actionButton, isLoading && styles.actionButtonDisabled]}
-        />
+        embedded ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              location !== null ? 'Ambil Ulang Lokasi' : 'Ambil Lokasi Saya'
+            }
+            disabled={isLoading}
+            style={({ pressed }) => [
+              styles.embeddedActionButton,
+              isLoading && styles.actionButtonDisabled,
+              { opacity: pressed ? 0.82 : 1 },
+            ]}
+            onPress={fetchCurrentLocation}
+          >
+            <Ionicons name="locate-outline" size={16} color="#0B2039" />
+            <Text style={styles.embeddedActionText}>
+              {isLoading
+                ? 'Mengambil Lokasi...'
+                : location !== null
+                  ? 'Ambil Ulang Lokasi'
+                  : 'Ambil Lokasi Saya'}
+            </Text>
+          </Pressable>
+        ) : (
+          <PrimaryButton
+            label={
+              isLoading
+                ? 'Mengambil Lokasi...'
+                : location !== null
+                  ? 'Ambil Ulang Lokasi'
+                  : 'Ambil Lokasi Saya'
+            }
+            disabled={isLoading}
+            onPress={fetchCurrentLocation}
+            style={[styles.actionButton, isLoading && styles.actionButtonDisabled]}
+          />
+        )
       ) : null}
     </View>
   );
@@ -178,185 +242,203 @@ export const LocationCard: React.FC = () => {
 const styles = StyleSheet.create({
   cardContainer: {
     backgroundColor: colors.surface,
-    borderRadius: radius.md,
+    borderRadius: 20,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: '#E4EEF8',
     padding: spacing.md,
     marginBottom: spacing.md,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-    elevation: 1,
+  },
+  embeddedContainer: {
+    backgroundColor: 'transparent',
+    paddingTop: 10,
   },
   headerRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
-    paddingBottom: spacing.xs,
+    marginBottom: 12,
     gap: spacing.xs,
+  },
+  embeddedHeaderRow: {
+    marginBottom: 10,
   },
   titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     flex: 1,
+    minWidth: 0,
+    gap: 8,
   },
-  pinIcon: {
-    fontSize: 20,
-    marginRight: spacing.xs,
+  iconBadge: {
+    width: 28,
+    height: 28,
+    borderRadius: 9,
+    backgroundColor: '#EDF4FC',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  titleTextWrap: {
+    flex: 1,
+    minWidth: 0,
   },
   titleText: {
-    fontSize: typography.body,
+    fontSize: 13.5,
     fontWeight: '700',
-    color: colors.text,
+    color: '#0B2039',
   },
   subtitleText: {
-    fontSize: typography.caption - 2,
-    color: colors.muted,
+    fontSize: 11.5,
+    color: '#53687E',
   },
   statusBadge: {
-    backgroundColor: colors.background,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
+    backgroundColor: '#F5F7FA',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
     borderRadius: radius.full,
+    flexShrink: 0,
   },
   statusBadgeGranted: {
     backgroundColor: '#EAF6EE',
-    borderColor: '#B7E1C4',
   },
   statusBadgeDenied: {
-    backgroundColor: '#FDF2F2',
-    borderColor: '#F5C6CB',
+    backgroundColor: '#FEF2F2',
   },
   statusBadgeText: {
     fontSize: 11,
-    fontWeight: '600',
-    color: colors.muted,
+    fontWeight: '700',
+    color: '#53687E',
   },
   statusBadgeTextGranted: {
-    color: '#1E7E34',
+    color: '#15803D',
   },
   statusBadgeTextDenied: {
-    color: '#C62828',
+    color: '#DC2626',
   },
   loadingContainer: {
-    paddingVertical: spacing.md,
+    paddingVertical: 14,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
   },
   loadingText: {
-    marginTop: spacing.sm,
-    fontSize: typography.caption,
-    color: colors.muted,
+    fontSize: 12.5,
+    color: '#53687E',
     textAlign: 'center',
   },
   errorContainer: {
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.md,
+    paddingVertical: 12,
+    paddingHorizontal: 12,
     alignItems: 'center',
-    backgroundColor: '#FDF2F2',
-    borderRadius: radius.sm,
-    marginBottom: spacing.sm,
-  },
-  errorIcon: {
-    fontSize: 22,
-    marginBottom: spacing.xs,
+    backgroundColor: '#FEF2F2',
+    borderRadius: 14,
+    marginBottom: 4,
+    gap: 4,
   },
   errorTitle: {
-    fontSize: typography.caption + 1,
+    fontSize: 13.5,
     fontWeight: '700',
-    color: '#C62828',
-    marginBottom: 4,
+    color: '#DC2626',
   },
   errorMessage: {
-    fontSize: typography.caption - 1,
-    color: colors.text,
+    fontSize: 12,
+    color: '#53687E',
     textAlign: 'center',
-    lineHeight: 18,
-    marginBottom: spacing.sm,
+    lineHeight: 17,
+    marginBottom: 4,
   },
   retryButton: {
-    backgroundColor: colors.primary,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
-    borderRadius: radius.sm,
+    backgroundColor: '#0B2039',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 12,
   },
   retryButtonText: {
-    color: colors.surface,
-    fontSize: typography.caption,
-    fontWeight: '600',
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '700',
   },
   emptyStateBox: {
-    backgroundColor: colors.background,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    marginBottom: spacing.md,
+    backgroundColor: '#F5F7FA',
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 10,
   },
   emptyStateText: {
-    fontSize: typography.caption - 1,
-    color: colors.muted,
-    lineHeight: 19,
+    fontSize: 12,
+    color: '#53687E',
+    lineHeight: 18,
     textAlign: 'center',
   },
   coordsWrapper: {
-    marginBottom: spacing.md,
-    gap: spacing.sm,
+    marginBottom: 10,
+    gap: 8,
   },
   coordsGrid: {
     flexDirection: 'row',
-    gap: spacing.sm,
+    gap: 8,
   },
   coordItem: {
     flex: 1,
-    backgroundColor: colors.background,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingHorizontal: spacing.sm + 4,
-    paddingVertical: spacing.sm,
+    backgroundColor: '#F5F7FA',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   coordLabel: {
-    fontSize: 12,
-    color: colors.muted,
+    fontSize: 11,
+    color: '#53687E',
+    fontWeight: '500',
     marginBottom: 2,
   },
   coordValue: {
-    fontSize: typography.body - 1,
+    fontSize: 13.5,
     fontWeight: '700',
-    color: colors.primary,
+    color: '#0B2039',
   },
   accuracyRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    backgroundColor: colors.background,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingHorizontal: spacing.sm + 4,
-    paddingVertical: spacing.sm,
+    backgroundColor: '#F5F7FA',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
   },
   accuracyValue: {
-    fontSize: typography.caption,
+    fontSize: 13.5,
     fontWeight: '700',
-    color: colors.text,
+    color: '#0B2039',
+  },
+  timestampCol: {
+    alignItems: 'flex-end',
   },
   timestampText: {
-    fontSize: 11,
-    color: colors.muted,
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#3878B8',
+  },
+  embeddedActionButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: '#EDF4FC',
+    borderRadius: 14,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+  },
+  embeddedActionText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#0B2039',
   },
   actionButton: {
     minHeight: 44,
     paddingVertical: spacing.sm + 2,
   },
   actionButtonDisabled: {
-    opacity: 0.65,
+    opacity: 0.6,
   },
 });

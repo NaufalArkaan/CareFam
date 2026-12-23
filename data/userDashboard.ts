@@ -1,83 +1,75 @@
 import { FeatureItem, InfoItem } from '../types';
 
-// RUBRIK: Type & Array of Objects
+// Daftar 6 layanan utama keluarga pada beranda CareFam
+// (Menu Push Notification dipindahkan ke Pengaturan Notifikasi)
 export const USER_FEATURES: FeatureItem[] = [
   {
     id: 1,
-    title: 'Family Management',
+    title: 'Keluarga',
     description: 'Kelola profil keluarga',
-    icon: '👨‍👩‍👧',
+    icon: 'people-outline',
     route: '/family',
     status: 'active',
   },
   {
     id: 2,
-    title: 'Medical Records',
+    title: 'Rekam Medis',
     description: 'Riwayat diagnosis dan dokumen',
-    icon: '📋',
+    icon: 'document-text-outline',
     route: '/medical-records',
     status: 'active',
   },
   {
     id: 3,
-    title: 'Hospital Finder',
+    title: 'Rumah Sakit',
     description: 'Pencarian rumah sakit',
-    icon: '🏥',
+    icon: 'business-outline',
     route: '/hospital-finder',
     status: 'active',
   },
   {
     id: 4,
     title: 'Emergency SOS',
-    description: 'Simulasi bantuan darurat keluarga',
-    icon: '🚨',
+    description: 'Bantuan darurat keluarga',
+    icon: 'alert-circle-outline',
     route: '/emergency-sos',
     status: 'active',
   },
   {
     id: 5,
-    title: 'Health Reminder & Monitoring',
-    description: 'Pengingat dan pencatatan kesehatan seluruh anggota keluarga',
-    icon: '⏰',
+    title: 'Pengingat',
+    description: 'Jadwal pengingat kesehatan',
+    icon: 'notifications-outline',
     route: '/health-reminder',
     status: 'active',
   },
   {
     id: 6,
-    title: 'Edukasi Kesehatan',
-    description: 'Artikel dan berita kesehatan keluarga terpercaya',
-    icon: '📚',
+    title: 'Edukasi',
+    description: 'Artikel kesehatan keluarga',
+    icon: 'book-outline',
     route: '/education',
-    status: 'active',
-  },
-  {
-    id: 7,
-    title: 'Push Notification',
-    description: 'Pendaftaran token push & uji notifikasi jarak jauh',
-    icon: '🔔',
-    route: '/push-notifications',
     status: 'active',
   },
 ];
 
-// RUBRIK: Type & Array of Objects
 export const PROFILE_INFO: InfoItem[] = [
   {
     id: 1,
     label: 'Email',
     value: 'user@carefam.test',
-    icon: '📧',
+    icon: 'mail-outline',
   },
   {
     id: 2,
     label: 'Anggota keluarga',
-    value: '3 orang',
-    icon: '👥',
+    value: '0 orang',
+    icon: 'people-outline',
   },
   {
     id: 3,
     label: 'Status akun',
     value: 'Aktif',
-    icon: '✅',
+    icon: 'shield-checkmark-outline',
   },
 ];

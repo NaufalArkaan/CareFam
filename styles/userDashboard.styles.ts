@@ -1,15 +1,15 @@
 import { StyleSheet } from 'react-native';
-import { colors, spacing, typography, radius } from '../constants/theme';
+import { colors, spacing, typography } from '../constants/theme';
 
 // RUBRIK: Inline & External Styles
 export const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.background,
+    backgroundColor: '#F5F7FA',
   },
   scrollContent: {
-    padding: spacing.md,
-    paddingBottom: spacing.xl * 2,
+    paddingTop: spacing.md,
+    paddingBottom: 116,
   },
   greetingText: {
     fontSize: typography.body,
@@ -18,6 +18,7 @@ export const styles = StyleSheet.create({
     marginTop: spacing.sm,
   },
   section: {
+    paddingHorizontal: spacing.md,
     marginBottom: spacing.lg,
   },
   sectionHeader: {
@@ -37,28 +38,5 @@ export const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-  },
-  disclaimerCard: {
-    backgroundColor: colors.surface,
-    padding: spacing.md,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    marginBottom: spacing.lg,
-  },
-  disclaimerText: {
-    fontSize: typography.caption,
-    color: colors.muted,
-    textAlign: 'center',
-    lineHeight: 20,
-  },
-  logoutContainer: {
-    alignItems: 'center',
-    paddingVertical: spacing.md,
-  },
-  logoutText: {
-    fontSize: typography.body,
-    fontWeight: 'bold',
-    color: colors.accent,
   },
 });

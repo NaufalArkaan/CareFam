@@ -1,5 +1,7 @@
 // RUBRIK: Modul 3 — Custom & Pre-built Async Function (Naufal)
 
+import type { Ionicons } from '@expo/vector-icons';
+
 /**
  * Pemetaan kode cuaca WMO (World Meteorological Organization) ke deskripsi teks bahasa Indonesia.
  * Sesuai panduan Open-Meteo & WMO Code table 4677.
@@ -39,6 +41,45 @@ export function getWeatherDescription(code: number): string {
       return 'Badai Petir';
     default:
       return 'Kondisi cuaca lainnya';
+  }
+}
+
+/**
+ * Mengembalikan nama ikon vektor Ionicons profesional berdasarkan weatherCode WMO.
+ */
+export function getWeatherIoniconName(
+  code: number
+): keyof typeof Ionicons.glyphMap {
+  switch (code) {
+    case 0:
+      return 'sunny-outline';
+    case 1:
+    case 2:
+      return 'partly-sunny-outline';
+    case 3:
+    case 45:
+    case 48:
+      return 'cloudy-outline';
+    case 51:
+    case 53:
+    case 55:
+    case 61:
+    case 63:
+    case 65:
+    case 80:
+    case 81:
+    case 82:
+      return 'rainy-outline';
+    case 71:
+    case 73:
+    case 75:
+      return 'snow-outline';
+    case 95:
+    case 96:
+    case 99:
+      return 'thunderstorm-outline';
+    default:
+      return 'partly-sunny-outline';
   }
 }
 

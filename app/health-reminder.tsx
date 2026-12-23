@@ -1,608 +1,1182 @@
-// RUBRIK: Modul 6 — Pemberitahuan Lokal & Terjadwal (Naufal)
-
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  Modal,
+  Platform,
   Pressable,
+  RefreshControl,
   ScrollView,
+  Switch,
   Text,
   View,
 } from 'react-native';
-import { useRouter } from 'expo-router';
-import { Header } from '../components/common/Header';
-import { PrimaryButton } from '../components/common/PrimaryButton';
-import { colors } from '../constants/theme';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { getFloatingNavBottomPadding } from '../components/navigation/FloatingBottomNav';
+import { HealthCalendarView } from '../components/reminders/HealthCalendarView';
+import { ReminderFormSheet } from '../components/reminders/ReminderFormSheet';
+import { useAuth } from '../context/AuthContext';
+import { getFamilyMembers } from '../services/familyService';
 import {
-  cancelLocalNotificationById,
+  computeHealthReminderStatus,
+  createHealthReminder,
+  deleteHealthReminder,
+  formatShortIndonesianDate,
+  getHealthReminderSummary,
+  getLocalDateString,
+  getUserHealthReminders,
+  loadUserNotificationPreferences,
+  recordDailyHealthCheckin,
+  toggleHealthReminderCompleted,
+  updateHealthReminder,
+} from '../services/healthReminderService';
+import {
+  cancelPersonalReminderNotificationAsync,
   ensureNotificationPermissionAsync,
   getNotificationPermissionStateAsync,
-  isNotificationStillScheduledAsync,
   NotificationPermissionState,
-  ReminderCategory,
-  ReminderTargetScreen,
-  scheduleDelayedLocalNotification,
-  sendInstantLocalNotification,
+  syncAllPersonalReminderNotificationsAsync,
+  syncPersonalReminderNotificationAsync,
+  syncSmartDailyRemindersAsync,
 } from '../services/localNotificationService';
-import { styles } from '../styles/userHealthReminder.styles';
+import { reminderColors, styles } from '../styles/userHealthReminder.styles';
+import type { FamilyMember } from '../types';
+import {
+  CreateHealthReminderInput,
+  DEFAULT_USER_NOTIFICATION_PREFERENCES,
+  formatOffsetLabel,
+  getReminderCategoryMeta,
+  getReminderFrequencyLabel,
+  HealthReminderFilter,
+  HealthReminderItem,
+  HealthReminderStatus,
+  UserNotificationPreferences,
+} from '../types/healthReminder';
+import {
+  triggerLightImpact,
+  triggerSelectionHaptic,
+  triggerSuccessHaptic,
+} from '../utils/haptics';
 
-interface ReminderPreset {
-  id: ReminderCategory;
+const FILTER_OPTIONS: ReadonlyArray<{
+  key: HealthReminderFilter;
   label: string;
-  title: string;
-  body: string;
-  screen: ReminderTargetScreen;
-}
-
-interface ActiveScheduledReminder {
-  id: string;
-  title: string;
-  category: ReminderCategory;
-  delaySeconds: number;
-  scheduledForTimestamp: number;
-}
-
-const REMINDER_PRESETS: readonly ReminderPreset[] = [
-  {
-    id: 'medical_review',
-    label: 'Tinjau Rekam Medis',
-    title: 'Pengingat Tinjau Rekam Medis',
-    body: 'Waktunya meninjau kembali dokumen pemeriksaan dan tindak lanjut kesehatan keluarga di CareFam.',
-    screen: 'medical-records',
-  },
-  {
-    id: 'medication_check',
-    label: 'Cek Jadwal Minum Obat',
-    title: 'Pengingat Jadwal Kesehatan',
-    body: 'Pastikan jadwal konsumsi obat dan pemantauan rutin keluarga hari ini sudah tercatat.',
-    screen: 'health-reminder',
-  },
-  {
-    id: 'family_checkup',
-    label: 'Perbarui Data Keluarga',
-    title: 'Pengingat Profil Keluarga',
-    body: 'Periksa kembali profil anggota keluarga dan kontak darurat agar selalu mutakhir.',
-    screen: 'family',
-  },
+}> = [
+  { key: 'all', label: 'Semua' },
+  { key: 'upcoming', label: 'Mendatang' },
+  { key: 'completed', label: 'Selesai' },
+  { key: 'missed', label: 'Terlewat' },
 ];
 
-const DELAY_OPTIONS_SECONDS: readonly number[] = [5, 10, 30, 60];
-
-function getPermissionLabel(status: NotificationPermissionState): string {
-  if (status === 'granted') {
-    return 'Diizinkan';
+function getStatusBadgeStyle(status: HealthReminderStatus): {
+  label: string;
+  bg: string;
+  color: string;
+} {
+  if (status === 'completed') {
+    return {
+      label: 'Selesai',
+      bg: reminderColors.successBg,
+      color: reminderColors.success,
+    };
   }
-  if (status === 'denied') {
-    return 'Izin Ditolak';
+  if (status === 'missed') {
+    return {
+      label: 'Terlewat',
+      bg: reminderColors.dangerBg,
+      color: reminderColors.danger,
+    };
   }
-  return 'Belum Diminta';
-}
-
-function formatErrorMessage(err: unknown): string {
-  if (err instanceof Error && err.message.trim().length > 0) {
-    return err.message;
-  }
-  return 'Terjadi kesalahan saat memproses notifikasi lokal.';
-}
-
-function formatClockTime(timestamp: number): string {
-  const date = new Date(timestamp);
-  const hours = date.getHours().toString().padStart(2, '0');
-  const minutes = date.getMinutes().toString().padStart(2, '0');
-  const seconds = date.getSeconds().toString().padStart(2, '0');
-  return `${hours}:${minutes}:${seconds}`;
+  return {
+    label: 'Mendatang',
+    bg: reminderColors.softTint,
+    color: reminderColors.secondary,
+  };
 }
 
 export default function HealthReminderScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { user } = useAuth();
+  const activeUserId = user?.id ?? '';
+  const userDisplayName =
+    (user?.user_metadata?.full_name as string | undefined) ||
+    (user?.user_metadata?.callsign as string | undefined) ||
+    'Keluarga';
 
+  const [reminders, setReminders] = useState<HealthReminderItem[]>([]);
+  const [familyMembers, setFamilyMembers] = useState<FamilyMember[]>([]);
+  const [prefs, setPrefs] = useState<UserNotificationPreferences>(
+    DEFAULT_USER_NOTIFICATION_PREFERENCES
+  );
   const [permissionState, setPermissionState] =
     useState<NotificationPermissionState>('undetermined');
-  const [selectedPresetId, setSelectedPresetId] =
-    useState<ReminderCategory>('medical_review');
-  const [selectedDelaySeconds, setSelectedDelaySeconds] = useState<number>(10);
 
-  // CHECKPOINT 3: Penyimpanan string ID hasil scheduleNotificationAsync
-  const [activeScheduled, setActiveScheduled] =
-    useState<ActiveScheduledReminder | null>(null);
-  const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
-  const [lastInstantId, setLastInstantId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
+  const [activeFilter, setActiveFilter] = useState<HealthReminderFilter>('all');
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'info' | 'error';
+    text: string;
+  } | null>(null);
 
-  const [isProcessing, setIsProcessing] = useState<boolean>(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isFormVisible, setIsFormVisible] = useState<boolean>(false);
+  const [formMode, setFormMode] = useState<'create' | 'edit'>('create');
+  const [editingItem, setEditingItem] = useState<HealthReminderItem | null>(
+    null
+  );
+  const [formInitialDate, setFormInitialDate] = useState<string | null>(null);
+  const [detailItem, setDetailItem] = useState<HealthReminderItem | null>(null);
 
-  const isProcessingRef = useRef<boolean>(false);
+  const loadAllData = useCallback(
+    async (refresh = false) => {
+      if (!activeUserId) {
+        setReminders([]);
+        setIsLoading(false);
+        return;
+      }
 
-  const selectedPreset =
-    REMINDER_PRESETS.find((item) => item.id === selectedPresetId) ??
-    REMINDER_PRESETS[0];
+      if (refresh) setIsRefreshing(true);
+      else setIsLoading(true);
+      setLoadError(null);
 
-  // Memeriksa status izin eksisting secara pasif (tanpa memunculkan popup otomatis)
-  const refreshPermissionState = useCallback(async () => {
-    try {
-      const result = await getNotificationPermissionStateAsync();
-      setPermissionState(result.status);
-    } catch {
-      // Abaikan kegagalan pembacaan status awal
+      try {
+        const [items, members, loadedPrefs, perm] = await Promise.all([
+          getUserHealthReminders(activeUserId),
+          getFamilyMembers(),
+          loadUserNotificationPreferences(activeUserId),
+          getNotificationPermissionStateAsync(),
+        ]);
+
+        setReminders(items);
+        setFamilyMembers(members);
+        setPrefs(loadedPrefs);
+        setPermissionState(perm.status);
+
+        if (perm.granted) {
+          void syncAllPersonalReminderNotificationsAsync(activeUserId, items);
+          void syncSmartDailyRemindersAsync({
+            userId: activeUserId,
+            displayName: userDisplayName,
+            preferences: loadedPrefs,
+            reminders: items,
+            requestPermission: false,
+          });
+        }
+      } catch (err: unknown) {
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat jadwal pengingat kesehatan.'
+        );
+      } finally {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
+    },
+    [activeUserId, userDisplayName]
+  );
+
+  useEffect(() => {
+    void loadAllData();
+  }, [loadAllData]);
+
+  const showFeedback = (type: 'info' | 'error', text: string) => {
+    setFeedback({ type, text });
+  };
+
+  const handleRequestPermission = async () => {
+    const result = await ensureNotificationPermissionAsync();
+    setPermissionState(result.status);
+    if (result.granted && activeUserId) {
+      await syncAllPersonalReminderNotificationsAsync(activeUserId, reminders);
+      await syncSmartDailyRemindersAsync({
+        userId: activeUserId,
+        displayName: userDisplayName,
+        preferences: prefs,
+        reminders,
+        requestPermission: false,
+      });
+      showFeedback('info', 'Izin notifikasi diaktifkan dan jadwal disinkronkan.');
+    } else {
+      showFeedback(
+        'error',
+        result.canAskAgain
+          ? 'Izin notifikasi belum diberikan.'
+          : 'Izin notifikasi ditolak permanen. Aktifkan melalui Pengaturan perangkat.'
+      );
     }
-  }, []);
+  };
 
-  useEffect(() => {
-    void refreshPermissionState();
-  }, [refreshPermissionState]);
+  const handleOpenCreate = (datePreset?: string) => {
+    void triggerLightImpact();
+    setFormMode('create');
+    setEditingItem(null);
+    setFormInitialDate(datePreset ?? null);
+    setIsFormVisible(true);
+  };
 
-  // Countdown lokal untuk memantau pengingat terjadwal yang masih aktif
-  useEffect(() => {
-    if (!activeScheduled) {
-      setRemainingSeconds(0);
+  const handleOpenEdit = (item: HealthReminderItem) => {
+    void triggerLightImpact();
+    setDetailItem(null);
+    setFormMode('edit');
+    setEditingItem(item);
+    setFormInitialDate(null);
+    setIsFormVisible(true);
+  };
+
+  const handleSubmitForm = async (input: CreateHealthReminderInput) => {
+    if (!activeUserId) return;
+    setIsSubmitting(true);
+    setFeedback(null);
+
+    try {
+      let savedItem: HealthReminderItem;
+      let nextList: HealthReminderItem[];
+
+      if (formMode === 'edit' && editingItem) {
+        savedItem = await updateHealthReminder(
+          activeUserId,
+          editingItem.id,
+          input
+        );
+        nextList = reminders.map((r) =>
+          r.id === savedItem.id ? savedItem : r
+        );
+      } else {
+        savedItem = await createHealthReminder(activeUserId, input);
+        nextList = [savedItem, ...reminders];
+      }
+
+      setReminders(nextList);
+      setIsFormVisible(false);
+
+      const scheduled = await syncPersonalReminderNotificationAsync(
+        activeUserId,
+        savedItem,
+        true
+      );
+      const perm = await getNotificationPermissionStateAsync();
+      setPermissionState(perm.status);
+
+      await syncSmartDailyRemindersAsync({
+        userId: activeUserId,
+        displayName: userDisplayName,
+        preferences: prefs,
+        reminders: nextList,
+        requestPermission: false,
+      });
+
+      void triggerSuccessHaptic();
+      showFeedback(
+        'info',
+        formMode === 'edit'
+          ? 'Pengingat kesehatan diperbarui.'
+          : scheduled || Platform.OS === 'web'
+            ? 'Pengingat kesehatan berhasil ditambahkan.'
+            : 'Pengingat tersimpan. Aktifkan izin notifikasi agar pengingat berbunyi.'
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleToggleCompleted = async (item: HealthReminderItem) => {
+    if (!activeUserId) return;
+    void triggerSelectionHaptic();
+
+    try {
+      const updated = await toggleHealthReminderCompleted(activeUserId, item);
+      const nextList = reminders.map((r) => (r.id === updated.id ? updated : r));
+      setReminders(nextList);
+
+      if (detailItem?.id === updated.id) {
+        setDetailItem(updated);
+      }
+
+      await syncPersonalReminderNotificationAsync(activeUserId, updated, false);
+      await syncSmartDailyRemindersAsync({
+        userId: activeUserId,
+        displayName: userDisplayName,
+        preferences: prefs,
+        reminders: nextList,
+        requestPermission: false,
+      });
+
+      const nowCompleted = computeHealthReminderStatus(updated) === 'completed';
+      showFeedback(
+        'info',
+        nowCompleted
+          ? `"${updated.title}" ditandai selesai.`
+          : `Status selesai "${updated.title}" dibatalkan.`
+      );
+    } catch (err: unknown) {
+      showFeedback(
+        'error',
+        err instanceof Error ? err.message : 'Gagal memperbarui status.'
+      );
+    }
+  };
+
+  const handleToggleActive = async (
+    item: HealthReminderItem,
+    nextActive: boolean
+  ) => {
+    if (!activeUserId) return;
+    void triggerSelectionHaptic();
+
+    try {
+      const updated = await updateHealthReminder(activeUserId, item.id, {
+        isActive: nextActive,
+      });
+      const nextList = reminders.map((r) => (r.id === updated.id ? updated : r));
+      setReminders(nextList);
+
+      if (nextActive) {
+        await syncPersonalReminderNotificationAsync(activeUserId, updated, true);
+        const perm = await getNotificationPermissionStateAsync();
+        setPermissionState(perm.status);
+      } else {
+        await cancelPersonalReminderNotificationAsync(activeUserId, updated.id);
+      }
+
+      await syncSmartDailyRemindersAsync({
+        userId: activeUserId,
+        displayName: userDisplayName,
+        preferences: prefs,
+        reminders: nextList,
+        requestPermission: false,
+      });
+
+      showFeedback(
+        'info',
+        nextActive
+          ? `Pengingat "${updated.title}" diaktifkan.`
+          : `Pengingat "${updated.title}" dinonaktifkan.`
+      );
+    } catch (err: unknown) {
+      showFeedback(
+        'error',
+        err instanceof Error ? err.message : 'Gagal mengubah status pengingat.'
+      );
+    }
+  };
+
+  const executeDelete = async (item: HealthReminderItem) => {
+    if (!activeUserId) return;
+    try {
+      await cancelPersonalReminderNotificationAsync(activeUserId, item.id);
+      await deleteHealthReminder(activeUserId, item.id);
+
+      const nextList = reminders.filter((r) => r.id !== item.id);
+      setReminders(nextList);
+      setDetailItem(null);
+
+      await syncSmartDailyRemindersAsync({
+        userId: activeUserId,
+        displayName: userDisplayName,
+        preferences: prefs,
+        reminders: nextList,
+        requestPermission: false,
+      });
+
+      showFeedback('info', `Pengingat "${item.title}" dihapus.`);
+    } catch (err: unknown) {
+      showFeedback(
+        'error',
+        err instanceof Error ? err.message : 'Gagal menghapus pengingat.'
+      );
+    }
+  };
+
+  const handleDeleteConfirmation = (item: HealthReminderItem) => {
+    if (Platform.OS === 'web') {
+      const confirmed =
+        typeof window !== 'undefined'
+          ? window.confirm(`Hapus pengingat "${item.title}"?`)
+          : true;
+      if (confirmed) {
+        void executeDelete(item);
+      }
       return;
     }
 
-    const updateRemaining = () => {
-      const diffMs = activeScheduled.scheduledForTimestamp - Date.now();
-      const nextSeconds = Math.max(0, Math.ceil(diffMs / 1000));
-      setRemainingSeconds(nextSeconds);
-
-      if (nextSeconds <= 0) {
-        setActiveScheduled(null);
-        setStatusMessage(
-          `Waktu jadwal untuk "${activeScheduled.title}" (ID: ${activeScheduled.id}) telah tiba.`
-        );
-      }
-    };
-
-    updateRemaining();
-    const intervalId = setInterval(updateRemaining, 1000);
-
-    return () => {
-      clearInterval(intervalId);
-    };
-  }, [activeScheduled]);
-
-  const handleBack = () => {
-    if (router.canGoBack()) {
-      router.back();
-    } else {
-      router.replace('/dashboard');
-    }
-  };
-
-  /**
-   * Memastikan izin notifikasi tersedia sebelum menjadwalkan notifikasi lokal.
-   * Tidak meminta izin berulang bila sudah ditolak permanen.
-   */
-  const verifyPermissionBeforeSchedule = async (): Promise<boolean> => {
-    const result = await ensureNotificationPermissionAsync();
-    setPermissionState(result.status);
-
-    if (!result.granted) {
-      const deniedMsg = result.canAskAgain
-        ? 'Izin notifikasi ditolak. Aktifkan izin notifikasi untuk menampilkan pengingat lokal CareFam.'
-        : 'Izin notifikasi ditolak secara permanen. Aktifkan izin notifikasi CareFam melalui Pengaturan perangkat.';
-      setErrorMessage(deniedMsg);
-      return false;
-    }
-
-    return true;
-  };
-
-  /**
-   * CHECKPOINT 2: Memicu notifikasi lokal instan (trigger: null).
-   */
-  const handleSendInstantNotification = async () => {
-    if (isProcessingRef.current) return;
-
-    isProcessingRef.current = true;
-    setIsProcessing(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
-
-    try {
-      const allowed = await verifyPermissionBeforeSchedule();
-      if (!allowed) return;
-
-      const notificationId = await sendInstantLocalNotification({
-        title: selectedPreset.title,
-        body: selectedPreset.body,
-        category: selectedPreset.id,
-        screen: selectedPreset.screen,
-      });
-
-      setLastInstantId(notificationId);
-      setStatusMessage(
-        `Notifikasi lokal instan "${selectedPreset.title}" berhasil dipicu (ID: ${notificationId}).`
-      );
-    } catch (err: unknown) {
-      setErrorMessage(formatErrorMessage(err));
-    } finally {
-      isProcessingRef.current = false;
-      setIsProcessing(false);
-    }
-  };
-
-  /**
-   * CHECKPOINT 2 & 3: Menjadwalkan notifikasi lokal tertunda (TIME_INTERVAL),
-   * menyimpan string ID hasil scheduleNotificationAsync, serta mencegah jadwal duplikat.
-   */
-  const handleScheduleDelayedNotification = async () => {
-    if (isProcessingRef.current) return;
-
-    isProcessingRef.current = true;
-    setIsProcessing(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
-
-    try {
-      // Pencegahan jadwal duplikat jika masih ada jadwal aktif yang belum terkirim/dibatalkan
-      if (activeScheduled) {
-        const stillPending = await isNotificationStillScheduledAsync(
-          activeScheduled.id
-        );
-        if (stillPending) {
-          setErrorMessage(
-            `Masih ada pengingat terjadwal aktif (ID: ${activeScheduled.id}). Batalkan jadwal aktif terlebih dahulu untuk menghindari jadwal duplikat.`
-          );
-          return;
-        }
-        setActiveScheduled(null);
-      }
-
-      const allowed = await verifyPermissionBeforeSchedule();
-      if (!allowed) return;
-
-      const notificationId = await scheduleDelayedLocalNotification(
+    Alert.alert(
+      'Hapus Pengingat',
+      `Hapus jadwal "${item.title}" beserta notifikasinya?`,
+      [
+        { text: 'Batal', style: 'cancel' },
         {
-          title: selectedPreset.title,
-          body: selectedPreset.body,
-          category: selectedPreset.id,
-          screen: selectedPreset.screen,
+          text: 'Hapus',
+          style: 'destructive',
+          onPress: () => {
+            void executeDelete(item);
+          },
         },
-        selectedDelaySeconds
-      );
-
-      const targetTimestamp = Date.now() + selectedDelaySeconds * 1000;
-      setActiveScheduled({
-        id: notificationId,
-        title: selectedPreset.title,
-        category: selectedPreset.id,
-        delaySeconds: selectedDelaySeconds,
-        scheduledForTimestamp: targetTimestamp,
-      });
-      setRemainingSeconds(selectedDelaySeconds);
-
-      setStatusMessage(
-        `Pengingat "${selectedPreset.title}" dijadwalkan dalam ${selectedDelaySeconds} detik (ID tersimpan: ${notificationId}).`
-      );
-    } catch (err: unknown) {
-      setErrorMessage(formatErrorMessage(err));
-    } finally {
-      isProcessingRef.current = false;
-      setIsProcessing(false);
-    }
+      ]
+    );
   };
 
-  /**
-   * CHECKPOINT 3: Membatalkan pengingat terjadwal secara spesifik berdasarkan ID
-   * menggunakan cancelScheduledNotificationAsync(id) tanpa menghapus notifikasi lain.
-   */
-  const handleCancelScheduledNotification = async () => {
-    if (isProcessingRef.current || !activeScheduled) return;
-
-    const targetId = activeScheduled.id;
-    const targetTitle = activeScheduled.title;
-
-    isProcessingRef.current = true;
-    setIsProcessing(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
-
-    try {
-      await cancelLocalNotificationById(targetId);
-      setActiveScheduled(null);
-      setRemainingSeconds(0);
-      setStatusMessage(
-        `Pengingat "${targetTitle}" dengan ID ${targetId} berhasil dibatalkan. Notifikasi lain milik pengguna tidak dihapus.`
-      );
-    } catch (err: unknown) {
-      setErrorMessage(formatErrorMessage(err));
-    } finally {
-      isProcessingRef.current = false;
-      setIsProcessing(false);
-    }
+  const handleDailyCheckin = async () => {
+    if (!activeUserId) return;
+    void triggerSuccessHaptic();
+    const updatedPrefs = await recordDailyHealthCheckin(activeUserId);
+    setPrefs(updatedPrefs);
+    await syncSmartDailyRemindersAsync({
+      userId: activeUserId,
+      displayName: userDisplayName,
+      preferences: updatedPrefs,
+      reminders,
+      requestPermission: false,
+    });
+    showFeedback(
+      'info',
+      'Check-in harian tercatat. Pengingat Daily Health Check hari ini tidak perlu dikirim.'
+    );
   };
 
-  const isGranted = permissionState === 'granted';
-  const isDenied = permissionState === 'denied';
-  const hasActiveSchedule = activeScheduled !== null && remainingSeconds > 0;
+  const summary = getHealthReminderSummary(reminders);
+  const todayStr = getLocalDateString();
+  const isCheckedInToday = prefs.lastCheckinDate === todayStr;
+
+  const filteredReminders = reminders.filter((item) => {
+    if (activeFilter === 'all') return true;
+    return computeHealthReminderStatus(item) === activeFilter;
+  });
 
   return (
     <View style={styles.container}>
-      <Header
-        title="Pengingat Kesehatan"
-        subtitle="Pemberitahuan lokal & terjadwal CareFam"
-        backgroundColor={colors.primary}
-      />
+      {/* Header Soft Gradient & Bentuk Abstrak (Konsisten dengan Dashboard User) */}
+      <View style={styles.headerOuterShadow}>
+        <LinearGradient
+          colors={['#CFE4FA', '#E5F0FC', '#F7FAFE']}
+          locations={[0, 0.56, 1]}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[
+            styles.headerGradient,
+            { paddingTop: Math.max(insets.top + 10, 18) },
+          ]}
+        >
+          <View pointerEvents="none" style={styles.abstractOrbTopRight} />
+          <View pointerEvents="none" style={styles.abstractOrbBottomLeft} />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Navigasi Kembali */}
-        <View style={styles.navigationBar}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Kembali ke Dashboard"
-            style={styles.backButton}
-            onPress={handleBack}
-          >
-            <Text style={styles.backButtonText}>← Kembali ke Dashboard</Text>
-          </Pressable>
+          <View style={styles.headerTopRow}>
+            <View style={styles.headerTitleWrap}>
+              <Text style={styles.headerTitle} numberOfLines={1}>
+                Pengingat Kesehatan
+              </Text>
+              <Text style={styles.headerSubtitle} numberOfLines={1}>
+                Jadwal obat, kontrol, & rutinitas keluarga
+              </Text>
+            </View>
 
-          <View style={styles.localTag}>
-            <Text style={styles.localTagText}>Notifikasi Lokal</Text>
-          </View>
-        </View>
-
-        {/* Penjelasan Singkat Lokal vs Push */}
-        <View style={styles.infoBanner}>
-          <Text style={styles.infoBannerTitle}>
-            ⏰ Pemberitahuan Lokal Perangkat
-          </Text>
-          <Text style={styles.infoBannerText}>
-            Pengingat ini dijadwalkan langsung di perangkat menggunakan
-            expo-notifications (bukan push jarak jauh dari server) sehingga
-            tetap dapat berbunyi sesuai waktu meski tanpa koneksi internet.
-          </Text>
-        </View>
-
-        {/* Status Izin Notifikasi */}
-        <View style={styles.card}>
-          <View style={styles.cardHeaderRow}>
-            <Text style={styles.cardTitle}>Status Izin Notifikasi</Text>
-            <View
-              style={[
-                styles.permissionBadge,
-                isGranted && styles.permissionBadgeGranted,
-                isDenied && styles.permissionBadgeDenied,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.permissionBadgeText,
-                  isGranted && styles.permissionBadgeTextGranted,
-                  isDenied && styles.permissionBadgeTextDenied,
+            <View style={styles.headerActions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Pengaturan Notifikasi"
+                onPress={() => {
+                  void triggerLightImpact();
+                  router.push('/notification-settings');
+                }}
+                style={({ pressed }) => [
+                  styles.settingsIconButton,
+                  { opacity: pressed ? 0.78 : 1 },
                 ]}
               >
-                {getPermissionLabel(permissionState)}
+                <Ionicons
+                  name="settings-outline"
+                  size={20}
+                  color={reminderColors.primary}
+                />
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Tambah pengingat kesehatan"
+                onPress={() => handleOpenCreate()}
+                style={({ pressed }) => [
+                  styles.addIconButton,
+                  { opacity: pressed ? 0.85 : 1 },
+                ]}
+              >
+                <Ionicons name="add" size={18} color="#FFFFFF" />
+                <Text style={styles.addIconButtonText}>Tambah</Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {/* Ringkasan Pengingat Aktual */}
+          <View style={styles.summaryGrid}>
+            <View style={styles.summaryCard}>
+              <Text style={styles.summaryValue}>{summary.upcoming}</Text>
+              <Text style={styles.summaryLabel}>Mendatang</Text>
+            </View>
+            <View style={styles.summaryCard}>
+              <Text style={[styles.summaryValue, styles.summaryValueSuccess]}>
+                {summary.completed}
+              </Text>
+              <Text style={styles.summaryLabel}>Selesai</Text>
+            </View>
+            <View style={styles.summaryCard}>
+              <Text style={[styles.summaryValue, styles.summaryValueDanger]}>
+                {summary.missed}
+              </Text>
+              <Text style={styles.summaryLabel}>Terlewat</Text>
+            </View>
+          </View>
+        </LinearGradient>
+      </View>
+
+      <ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: getFloatingNavBottomPadding(insets.bottom) },
+        ]}
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={() => {
+              void loadAllData(true);
+            }}
+            colors={[reminderColors.secondary]}
+            tintColor={reminderColors.secondary}
+          />
+        }
+      >
+        {/* Daily Check-in Strip (Terhubung ke Smart Daily Reminder) */}
+        <View style={styles.checkinBanner}>
+          <View style={styles.checkinLeft}>
+            <View
+              style={[
+                styles.checkinIconCircle,
+                isCheckedInToday && styles.checkinIconCircleDone,
+              ]}
+            >
+              <Ionicons
+                name={
+                  isCheckedInToday
+                    ? 'checkmark-circle'
+                    : 'sunny-outline'
+                }
+                size={18}
+                color={
+                  isCheckedInToday
+                    ? reminderColors.success
+                    : reminderColors.secondary
+                }
+              />
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.checkinTitle}>Check-in Kesehatan Harian</Text>
+              <Text style={styles.checkinSubtitle} numberOfLines={1}>
+                {isCheckedInToday
+                  ? 'Aktivitas check-in hari ini sudah tercatat'
+                  : 'Catat pengecekan jadwal keluarga hari ini'}
               </Text>
             </View>
           </View>
-          <Text style={[styles.cardSubtitle, { marginBottom: 0 }]}>
-            Izin hanya diminta saat Anda pertama kali memicu atau menjadwalkan
-            pengingat.
-          </Text>
-        </View>
 
-        {/* Indikator Loading & Feedback Status/Error */}
-        {isProcessing ? (
-          <View style={styles.loadingRow}>
-            <ActivityIndicator size="small" color={colors.primary} />
-            <Text style={styles.loadingText}>
-              Memproses jadwal notifikasi lokal...
-            </Text>
-          </View>
-        ) : null}
-
-        {errorMessage ? (
-          <View style={styles.statusErrorBox}>
-            <Text style={styles.statusErrorTitle}>Perhatian</Text>
-            <Text style={styles.statusErrorText}>{errorMessage}</Text>
-          </View>
-        ) : null}
-
-        {statusMessage ? (
-          <View style={styles.statusSuccessBox}>
-            <Text style={styles.statusSuccessTitle}>Status Jadwal</Text>
-            <Text style={styles.statusSuccessText}>{statusMessage}</Text>
-          </View>
-        ) : null}
-
-        {/* CHECKPOINT 3: Kartu Pengingat Terjadwal Aktif + ID + Pembatalan Spesifik */}
-        {hasActiveSchedule && activeScheduled ? (
-          <View style={styles.activeScheduleCard}>
-            <View style={styles.activeScheduleHeader}>
-              <Text style={styles.activeScheduleTitle}>
-                ⏳ Pengingat Terjadwal Aktif
-              </Text>
-              <View style={styles.countdownPill}>
-                <Text style={styles.countdownPillText}>
-                  {remainingSeconds} dtk lagi
-                </Text>
-              </View>
+          {isCheckedInToday ? (
+            <View style={styles.checkinDoneBadge}>
+              <Ionicons
+                name="checkmark"
+                size={13}
+                color={reminderColors.success}
+              />
+              <Text style={styles.checkinDoneText}>Selesai</Text>
             </View>
-
-            <View style={styles.scheduleMetaBox}>
-              <View style={styles.scheduleMetaRow}>
-                <Text style={styles.scheduleMetaLabel}>Topik</Text>
-                <Text style={styles.scheduleMetaValue}>
-                  {activeScheduled.title}
-                </Text>
-              </View>
-              <View style={styles.scheduleMetaRow}>
-                <Text style={styles.scheduleMetaLabel}>Notification ID</Text>
-                <Text
-                  style={styles.scheduleMetaValue}
-                  numberOfLines={2}
-                  ellipsizeMode="middle"
-                >
-                  {activeScheduled.id}
-                </Text>
-              </View>
-              <View style={styles.scheduleMetaRow}>
-                <Text style={styles.scheduleMetaLabel}>Perkiraan Muncul</Text>
-                <Text style={styles.scheduleMetaValue}>
-                  {formatClockTime(activeScheduled.scheduledForTimestamp)} (
-                  {activeScheduled.delaySeconds} detik)
-                </Text>
-              </View>
-            </View>
-
+          ) : (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Batalkan Pengingat Terjadwal Berdasarkan ID"
-              disabled={isProcessing}
-              style={[
-                styles.cancelScheduleButton,
-                isProcessing && styles.actionButtonDisabled,
-              ]}
+              accessibilityLabel="Catat check-in hari ini"
               onPress={() => {
-                void handleCancelScheduledNotification();
+                void handleDailyCheckin();
               }}
+              style={({ pressed }) => [
+                styles.checkinActionPill,
+                { opacity: pressed ? 0.82 : 1 },
+              ]}
             >
-              <Text style={styles.cancelScheduleButtonText}>
-                {isProcessing
-                  ? 'Membatalkan...'
-                  : '✕ Batalkan Pengingat Terjadwal Ini'}
-              </Text>
+              <Text style={styles.checkinActionText}>Check-in</Text>
+            </Pressable>
+          )}
+        </View>
+
+        {/* Peringatan Halus bila Izin Notifikasi Belum Aktif pada Native */}
+        {Platform.OS !== 'web' && permissionState === 'denied' ? (
+          <View style={styles.permissionBanner}>
+            <Text style={styles.permissionBannerText}>
+              Izin notifikasi perangkat nonaktif. Pengingat tetap tercatat, namun
+              tidak dapat muncul sebagai notifikasi.
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                void handleRequestPermission();
+              }}
+              style={styles.permissionBannerAction}
+            >
+              <Text style={styles.permissionBannerActionText}>Aktifkan</Text>
             </Pressable>
           </View>
         ) : null}
 
-        {/* Pilih Topik Pengingat CareFam */}
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>1. Pilih Topik Pengingat</Text>
-          <Text style={styles.cardSubtitle}>
-            Konten pengingat dirancang umum tanpa memuat data pribadi sensitif.
-          </Text>
-
-          <View style={styles.presetList}>
-            {REMINDER_PRESETS.map((preset) => {
-              const selected = preset.id === selectedPresetId;
-              return (
-                <Pressable
-                  key={preset.id}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Pilih topik ${preset.label}`}
-                  disabled={isProcessing}
-                  style={[
-                    styles.presetItem,
-                    selected && styles.presetItemSelected,
-                  ]}
-                  onPress={() => setSelectedPresetId(preset.id)}
-                >
-                  <Text
-                    style={[
-                      styles.presetTitle,
-                      selected && styles.presetTitleSelected,
-                    ]}
-                  >
-                    {selected ? '● ' : '○ '}
-                    {preset.label}
-                  </Text>
-                  <Text style={styles.presetBody}>{preset.body}</Text>
-                </Pressable>
-              );
-            })}
+        {feedback ? (
+          <View
+            style={[
+              styles.feedbackToast,
+              feedback.type === 'error' && styles.feedbackToastError,
+            ]}
+          >
+            <Ionicons
+              name={
+                feedback.type === 'error'
+                  ? 'alert-circle-outline'
+                  : 'checkmark-circle-outline'
+              }
+              size={16}
+              color={
+                feedback.type === 'error'
+                  ? reminderColors.danger
+                  : reminderColors.secondary
+              }
+            />
+            <Text
+              style={[
+                styles.feedbackToastText,
+                feedback.type === 'error' && styles.feedbackToastTextError,
+              ]}
+            >
+              {feedback.text}
+            </Text>
           </View>
-        </View>
+        ) : null}
 
-        {/* Aksi Notifikasi Instan */}
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>2. Notifikasi Lokal Instan</Text>
-          <Text style={styles.cardSubtitle}>
-            Menguji tampilan banner & suara foreground handler secara langsung
-            tanpa jeda waktu.
-          </Text>
-
+        {/* Pemilih Tampilan: Daftar Pengingat vs Kalender Kesehatan */}
+        <View style={styles.viewModeBar}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Kirim Notifikasi Lokal Instan"
-            disabled={isProcessing}
-            style={[
-              styles.secondaryActionButton,
-              isProcessing && styles.actionButtonDisabled,
-            ]}
+            accessibilityState={{ selected: viewMode === 'list' }}
             onPress={() => {
-              void handleSendInstantNotification();
+              void triggerSelectionHaptic();
+              setViewMode('list');
             }}
+            style={[
+              styles.viewModePill,
+              viewMode === 'list' && styles.viewModePillActive,
+            ]}
           >
-            <Text style={styles.secondaryActionButtonText}>
-              {isProcessing ? 'Memproses...' : '🔔 Kirim Notifikasi Instan'}
+            <Ionicons
+              name="list-outline"
+              size={15}
+              color={
+                viewMode === 'list' ? '#FFFFFF' : reminderColors.muted
+              }
+            />
+            <Text
+              style={[
+                styles.viewModeText,
+                viewMode === 'list' && styles.viewModeTextActive,
+              ]}
+            >
+              Daftar Pengingat
             </Text>
           </Pressable>
 
-          {lastInstantId ? (
-            <Text style={styles.instantMetaText}>
-              ID notifikasi instan terakhir: {lastInstantId}
-            </Text>
-          ) : null}
-        </View>
-
-        {/* Aksi Notifikasi Tertunda (Terjadwal) */}
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>
-            3. Notifikasi Terjadwal (Tertunda)
-          </Text>
-          <Text style={styles.cardSubtitle}>
-            Pilih jeda waktu lalu jadwalkan pengingat lokal menggunakan
-            TIME_INTERVAL trigger.
-          </Text>
-
-          <Text style={styles.sectionLabel}>Pilih Jeda Waktu:</Text>
-          <View style={styles.delayRow}>
-            {DELAY_OPTIONS_SECONDS.map((seconds) => {
-              const isSelected = selectedDelaySeconds === seconds;
-              return (
-                <Pressable
-                  key={seconds}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Pilih jeda ${seconds} detik`}
-                  disabled={isProcessing || hasActiveSchedule}
-                  style={[
-                    styles.delayChip,
-                    isSelected && styles.delayChipSelected,
-                    hasActiveSchedule && styles.actionButtonDisabled,
-                  ]}
-                  onPress={() => setSelectedDelaySeconds(seconds)}
-                >
-                  <Text
-                    style={[
-                      styles.delayChipText,
-                      isSelected && styles.delayChipTextSelected,
-                    ]}
-                  >
-                    {seconds} detik
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-
-          <PrimaryButton
-            label={
-              isProcessing
-                ? 'Menjadwalkan...'
-                : hasActiveSchedule
-                  ? `⏳ Jadwal Aktif (${remainingSeconds} dtk)`
-                  : `⏰ Jadwalkan (${selectedDelaySeconds} detik)`
-            }
-            disabled={isProcessing || hasActiveSchedule}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: viewMode === 'calendar' }}
             onPress={() => {
-              void handleScheduleDelayedNotification();
+              void triggerSelectionHaptic();
+              setViewMode('calendar');
             }}
             style={[
-              styles.actionButton,
-              (isProcessing || hasActiveSchedule) &&
-                styles.actionButtonDisabled,
+              styles.viewModePill,
+              viewMode === 'calendar' && styles.viewModePillActive,
             ]}
-          />
-
-          {hasActiveSchedule ? (
-            <Text style={styles.duplicateHintText}>
-              Penjadwalan baru dikunci sementara selama pengingat aktif masih
-              berjalan untuk mencegah jadwal duplikat. Batalkan jadwal aktif di
-              atas jika ingin menjadwalkan ulang.
+          >
+            <Ionicons
+              name="calendar-outline"
+              size={15}
+              color={
+                viewMode === 'calendar' ? '#FFFFFF' : reminderColors.muted
+              }
+            />
+            <Text
+              style={[
+                styles.viewModeText,
+                viewMode === 'calendar' && styles.viewModeTextActive,
+              ]}
+            >
+              Kalender
             </Text>
-          ) : null}
+          </Pressable>
         </View>
+
+        {/* Konten: Kalender Kesehatan atau Daftar Pengingat */}
+        {isLoading ? (
+          <View style={styles.stateCard}>
+            <ActivityIndicator size="small" color={reminderColors.secondary} />
+            <Text style={styles.stateDesc}>Memuat jadwal pengingat...</Text>
+          </View>
+        ) : loadError ? (
+          <View style={styles.stateCard}>
+            <View style={styles.stateIconWrap}>
+              <Ionicons
+                name="cloud-offline-outline"
+                size={24}
+                color={reminderColors.secondary}
+              />
+            </View>
+            <Text style={styles.stateTitle}>Gagal Memuat Jadwal</Text>
+            <Text style={styles.stateDesc}>{loadError}</Text>
+            <Pressable
+              style={styles.stateCtaButton}
+              onPress={() => {
+                void loadAllData(true);
+              }}
+            >
+              <Text style={styles.stateCtaText}>Coba Lagi</Text>
+            </Pressable>
+          </View>
+        ) : viewMode === 'calendar' ? (
+          <HealthCalendarView
+            reminders={reminders}
+            onSelectReminder={(item) => setDetailItem(item)}
+            onAddReminderForDate={(dateStr) => handleOpenCreate(dateStr)}
+          />
+        ) : (
+          <>
+            {/* Filter Jadwal */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.filterRow}
+            >
+              {FILTER_OPTIONS.map((filter) => {
+                const selected = activeFilter === filter.key;
+                return (
+                  <Pressable
+                    key={filter.key}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      void triggerSelectionHaptic();
+                      setActiveFilter(filter.key);
+                    }}
+                    style={[
+                      styles.filterPill,
+                      selected && styles.filterPillActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.filterPillText,
+                        selected && styles.filterPillTextActive,
+                      ]}
+                    >
+                      {filter.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            {filteredReminders.length === 0 ? (
+              <View style={styles.stateCard}>
+                <View style={styles.stateIconWrap}>
+                  <Ionicons
+                    name="calendar-outline"
+                    size={24}
+                    color={reminderColors.secondary}
+                  />
+                </View>
+                <Text style={styles.stateTitle}>
+                  {activeFilter === 'all'
+                    ? 'Belum ada pengingat kesehatan'
+                    : `Tidak ada jadwal ${FILTER_OPTIONS.find((f) => f.key === activeFilter)?.label.toLowerCase() ?? ''}`}
+                </Text>
+                <Text style={styles.stateDesc}>
+                  {activeFilter === 'all'
+                    ? 'Tambahkan jadwal minum obat, vitamin, imunisasi, atau kontrol rumah sakit keluarga.'
+                    : 'Coba pilih filter lain atau tambahkan pengingat baru.'}
+                </Text>
+                {activeFilter === 'all' ? (
+                  <Pressable
+                    style={styles.stateCtaButton}
+                    onPress={() => handleOpenCreate()}
+                  >
+                    <Ionicons name="add" size={16} color="#FFFFFF" />
+                    <Text style={styles.stateCtaText}>Tambah Pengingat</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : (
+              <View style={styles.listContainer}>
+                {filteredReminders.map((item) => {
+                  const catMeta = getReminderCategoryMeta(item.category);
+                  const status = computeHealthReminderStatus(item);
+                  const statusStyle = getStatusBadgeStyle(status);
+                  const isCompleted = status === 'completed';
+
+                  return (
+                    <Pressable
+                      key={item.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Detail pengingat ${item.title}`}
+                      onPress={() => setDetailItem(item)}
+                      style={[
+                        styles.reminderCard,
+                        !item.isActive && styles.reminderCardInactive,
+                      ]}
+                    >
+                      <View style={styles.reminderCardTop}>
+                        <View
+                          style={[
+                            styles.categoryIconBox,
+                            { backgroundColor: catMeta.softBg },
+                          ]}
+                        >
+                          <Ionicons
+                            name={catMeta.icon}
+                            size={19}
+                            color={catMeta.tint}
+                          />
+                        </View>
+
+                        <View style={styles.reminderInfoCol}>
+                          <View style={styles.reminderTitleRow}>
+                            <Text
+                              style={[
+                                styles.reminderTitle,
+                                isCompleted && styles.reminderTitleCompleted,
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {item.title}
+                            </Text>
+                            <View
+                              style={[
+                                styles.statusBadge,
+                                { backgroundColor: statusStyle.bg },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.statusBadgeText,
+                                  { color: statusStyle.color },
+                                ]}
+                              >
+                                {statusStyle.label}
+                              </Text>
+                            </View>
+                          </View>
+
+                          <View style={styles.reminderMetaLine}>
+                            <View style={styles.metaTag}>
+                              <Ionicons
+                                name="person-outline"
+                                size={12}
+                                color={reminderColors.muted}
+                              />
+                              <Text style={styles.metaText} numberOfLines={1}>
+                                {item.familyMemberName}
+                              </Text>
+                            </View>
+
+                            <View style={styles.metaTag}>
+                              <Ionicons
+                                name="time-outline"
+                                size={12}
+                                color={reminderColors.secondary}
+                              />
+                              <Text style={styles.metaTextStrong}>
+                                {item.time}
+                              </Text>
+                            </View>
+
+                            <View style={styles.metaTag}>
+                              <Ionicons
+                                name="repeat-outline"
+                                size={12}
+                                color={reminderColors.muted}
+                              />
+                              <Text style={styles.metaText}>
+                                {getReminderFrequencyLabel(
+                                  item.frequency,
+                                  true
+                                )}
+                              </Text>
+                            </View>
+
+                            {item.notificationOffsets.length > 0 ? (
+                              <View style={styles.metaTag}>
+                                <Ionicons
+                                  name="notifications-outline"
+                                  size={12}
+                                  color={reminderColors.secondary}
+                                />
+                                <Text style={styles.metaText}>
+                                  {item.notificationOffsets.length > 1
+                                    ? `${item.notificationOffsets.length} waktu`
+                                    : formatOffsetLabel(
+                                        item.notificationOffsets[0],
+                                        {
+                                          dayBeforeHour: item.dayBeforeHour,
+                                          dayBeforeMinute: item.dayBeforeMinute,
+                                          customOffsetMinutes:
+                                            item.customOffsetMinutes,
+                                        }
+                                      )}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                        </View>
+                      </View>
+
+                      <View style={styles.cardFooterRow}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            isCompleted
+                              ? 'Batalkan status selesai'
+                              : 'Tandai selesai'
+                          }
+                          onPress={() => {
+                            void handleToggleCompleted(item);
+                          }}
+                          style={[
+                            styles.completeToggleButton,
+                            isCompleted && styles.completeToggleButtonDone,
+                          ]}
+                        >
+                          <Ionicons
+                            name={
+                              isCompleted
+                                ? 'checkmark-circle'
+                                : 'checkmark-circle-outline'
+                            }
+                            size={16}
+                            color={
+                              isCompleted
+                                ? reminderColors.success
+                                : reminderColors.secondary
+                            }
+                          />
+                          <Text
+                            style={[
+                              styles.completeToggleText,
+                              isCompleted && styles.completeToggleTextDone,
+                            ]}
+                          >
+                            {isCompleted ? 'Selesai' : 'Tandai Selesai'}
+                          </Text>
+                        </Pressable>
+
+                        <View style={styles.switchWrap}>
+                          <Text style={styles.switchLabel}>
+                            {item.isActive ? 'Aktif' : 'Nonaktif'}
+                          </Text>
+                          <Switch
+                            accessibilityLabel={`Aktifkan pengingat ${item.title}`}
+                            value={item.isActive}
+                            onValueChange={(val) => {
+                              void handleToggleActive(item, val);
+                            }}
+                            trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
+                            thumbColor={
+                              item.isActive ? reminderColors.primary : '#F8FAFC'
+                            }
+                          />
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+          </>
+        )}
       </ScrollView>
+
+      {/* Bottom Sheet Form Tambah / Edit Pengingat */}
+      <ReminderFormSheet
+        visible={isFormVisible}
+        mode={formMode}
+        initialItem={editingItem}
+        initialDate={formInitialDate}
+        familyMembers={familyMembers}
+        isSubmitting={isSubmitting}
+        onClose={() => setIsFormVisible(false)}
+        onSubmit={handleSubmitForm}
+      />
+
+      {/* Bottom Sheet Detail Pengingat */}
+      <Modal
+        visible={detailItem !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDetailItem(null)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setDetailItem(null)}
+        >
+          {detailItem ? (
+            <Pressable
+              style={[
+                styles.detailSheet,
+                { paddingBottom: Math.max(insets.bottom + 18, 24) },
+              ]}
+              onPress={(e) => e.stopPropagation()}
+            >
+              <View style={styles.sheetHandle} />
+
+              <View style={styles.detailHeader}>
+                <Text style={styles.detailTitle} numberOfLines={2}>
+                  {detailItem.title}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Tutup detail pengingat"
+                  hitSlop={8}
+                  onPress={() => setDetailItem(null)}
+                >
+                  <Ionicons
+                    name="close"
+                    size={22}
+                    color={reminderColors.primary}
+                  />
+                </Pressable>
+              </View>
+
+              <ScrollView showsVerticalScrollIndicator={false}>
+                <View style={styles.detailInfoCard}>
+                  <View style={styles.detailInfoRow}>
+                    <Text style={styles.detailInfoLabel}>Anggota Keluarga</Text>
+                    <Text style={styles.detailInfoValue}>
+                      {detailItem.familyMemberName}
+                    </Text>
+                  </View>
+                  <View style={styles.detailInfoRow}>
+                    <Text style={styles.detailInfoLabel}>Kategori</Text>
+                    <Text style={styles.detailInfoValue}>
+                      {getReminderCategoryMeta(detailItem.category).label}
+                    </Text>
+                  </View>
+                  <View style={styles.detailInfoRow}>
+                    <Text style={styles.detailInfoLabel}>Tanggal & Waktu</Text>
+                    <Text style={styles.detailInfoValue}>
+                      {formatShortIndonesianDate(detailItem.date)} •{' '}
+                      {detailItem.time}
+                    </Text>
+                  </View>
+                  <View style={styles.detailInfoRow}>
+                    <Text style={styles.detailInfoLabel}>Pengulangan</Text>
+                    <Text style={styles.detailInfoValue}>
+                      {getReminderFrequencyLabel(detailItem.frequency)}
+                    </Text>
+                  </View>
+                  <View style={styles.detailInfoRow}>
+                    <Text style={styles.detailInfoLabel}>Pemberitahuan</Text>
+                    <Text style={styles.detailInfoValue}>
+                      {detailItem.notificationOffsets
+                        .map((k) =>
+                          formatOffsetLabel(k, {
+                            dayBeforeHour: detailItem.dayBeforeHour,
+                            dayBeforeMinute: detailItem.dayBeforeMinute,
+                            customOffsetMinutes: detailItem.customOffsetMinutes,
+                          })
+                        )
+                        .join(', ')}
+                    </Text>
+                  </View>
+                  <View
+                    style={[styles.detailInfoRow, styles.detailInfoRowLast]}
+                  >
+                    <Text style={styles.detailInfoLabel}>Status</Text>
+                    <Text style={styles.detailInfoValue}>
+                      {
+                        getStatusBadgeStyle(
+                          computeHealthReminderStatus(detailItem)
+                        ).label
+                      }{' '}
+                      ({detailItem.isActive ? 'Notifikasi Aktif' : 'Nonaktif'})
+                    </Text>
+                  </View>
+                </View>
+
+                {detailItem.notes ? (
+                  <View style={styles.detailNotesBox}>
+                    <Text style={styles.detailNotesLabel}>Catatan</Text>
+                    <Text style={styles.detailNotesText}>
+                      {detailItem.notes}
+                    </Text>
+                  </View>
+                ) : null}
+
+                <View style={styles.detailActionGrid}>
+                  <Pressable
+                    accessibilityRole="button"
+                    style={styles.detailPrimaryBtn}
+                    onPress={() => {
+                      void handleToggleCompleted(detailItem);
+                    }}
+                  >
+                    <Ionicons
+                      name="checkmark-circle-outline"
+                      size={18}
+                      color="#FFFFFF"
+                    />
+                    <Text style={styles.detailPrimaryBtnText}>
+                      {computeHealthReminderStatus(detailItem) === 'completed'
+                        ? 'Batalkan Status Selesai'
+                        : 'Tandai Selesai'}
+                    </Text>
+                  </Pressable>
+
+                  <View style={styles.detailRowActions}>
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.detailSecondaryBtn}
+                      onPress={() => handleOpenEdit(detailItem)}
+                    >
+                      <Ionicons
+                        name="create-outline"
+                        size={17}
+                        color={reminderColors.primary}
+                      />
+                      <Text style={styles.detailSecondaryBtnText}>Edit</Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      style={styles.detailDangerBtn}
+                      onPress={() => handleDeleteConfirmation(detailItem)}
+                    >
+                      <Ionicons
+                        name="trash-outline"
+                        size={17}
+                        color={reminderColors.danger}
+                      />
+                      <Text style={styles.detailDangerBtnText}>Hapus</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </ScrollView>
+            </Pressable>
+          ) : null}
+        </Pressable>
+      </Modal>
     </View>
   );
 }
