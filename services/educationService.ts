@@ -1,3 +1,6 @@
+import * as DocumentPicker from 'expo-document-picker';
+import * as ImagePicker from 'expo-image-picker';
+import { Platform } from 'react-native';
 import { supabase } from '../lib/supabase';
 import { getSystemSettings } from './systemSettingsService';
 import {
@@ -469,6 +472,205 @@ export interface EducationPushBroadcastResult {
   attempted: boolean;
   sentCount: number;
   message: string;
+}
+
+export interface SelectedEducationThumbnail {
+  name: string;
+  size: number;
+  type: string;
+  uri: string;
+  file?: File | Blob;
+}
+
+const EDUCATION_THUMBNAIL_BUCKET = 'health-education';
+const MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
+const ALLOWED_THUMBNAIL_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+const ALLOWED_THUMBNAIL_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp']);
+
+function resolveThumbnailExtAndMime(
+  name: string,
+  rawMime?: string
+): { ext: string; mime: string } {
+  const fromName = name.split('.').pop()?.toLowerCase().trim() ?? '';
+  const cleanMime = rawMime?.trim().toLowerCase() ?? '';
+
+  let ext = ALLOWED_THUMBNAIL_EXTS.has(fromName) ? fromName : '';
+  if (!ext) {
+    if (cleanMime === 'image/png') ext = 'png';
+    else if (cleanMime === 'image/webp') ext = 'webp';
+    else if (cleanMime === 'image/jpeg' || cleanMime === 'image/jpg') ext = 'jpg';
+  }
+
+  let mime = ALLOWED_THUMBNAIL_MIMES.has(cleanMime)
+    ? cleanMime === 'image/jpg'
+      ? 'image/jpeg'
+      : cleanMime
+    : '';
+  if (!mime && ext) {
+    if (ext === 'png') mime = 'image/png';
+    else if (ext === 'webp') mime = 'image/webp';
+    else mime = 'image/jpeg';
+  }
+
+  return { ext, mime };
+}
+
+async function validateThumbnailAsset(
+  candidate: SelectedEducationThumbnail
+): Promise<SelectedEducationThumbnail> {
+  const { ext, mime } = resolveThumbnailExtAndMime(
+    candidate.name,
+    candidate.type
+  );
+
+  if (!ext || !mime) {
+    throw new Error(
+      'Format gambar thumbnail tidak didukung. Gunakan file JPG, PNG, atau WEBP.'
+    );
+  }
+
+  let resolvedSize = candidate.size;
+  if (!resolvedSize || resolvedSize <= 0) {
+    try {
+      const resp = await fetch(candidate.uri);
+      const blob = await resp.blob();
+      resolvedSize = blob.size;
+    } catch {
+      resolvedSize = 0;
+    }
+  }
+
+  if (resolvedSize > MAX_THUMBNAIL_BYTES) {
+    throw new Error('Ukuran gambar thumbnail maksimal 5 MB.');
+  }
+
+  const safeName = candidate.name.includes('.')
+    ? candidate.name
+    : `${candidate.name}.${ext}`;
+
+  return {
+    ...candidate,
+    name: safeName,
+    type: mime,
+    size: resolvedSize,
+  };
+}
+
+/**
+ * Memilih gambar thumbnail artikel edukasi dari Galeri perangkat.
+ */
+export async function pickEducationThumbnailFromGallery(): Promise<SelectedEducationThumbnail | null> {
+  if (Platform.OS !== 'web') {
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) {
+      throw new Error(
+        'Izin akses galeri ditolak. Aktifkan izin foto di Pengaturan perangkat.'
+      );
+    }
+  }
+
+  const result = await ImagePicker.launchImageLibraryAsync({
+    mediaTypes: ['images'],
+    quality: 0.85,
+    allowsEditing: true,
+    aspect: [16, 9],
+  });
+
+  if (result.canceled || !result.assets || result.assets.length === 0) {
+    return null;
+  }
+
+  const asset = result.assets[0];
+  return validateThumbnailAsset({
+    name: asset.fileName?.trim() || `thumbnail_${Date.now()}.jpg`,
+    size: asset.fileSize ?? asset.file?.size ?? 0,
+    type: asset.mimeType ?? asset.file?.type ?? 'image/jpeg',
+    uri: asset.uri,
+    file: asset.file,
+  });
+}
+
+/**
+ * Memilih file gambar thumbnail artikel edukasi dari File Manager / Perangkat.
+ */
+export async function pickEducationThumbnailFromFile(): Promise<SelectedEducationThumbnail | null> {
+  const result = await DocumentPicker.getDocumentAsync({
+    type: ['image/jpeg', 'image/png', 'image/webp'],
+    copyToCacheDirectory: true,
+    multiple: false,
+  });
+
+  if (result.canceled || !result.assets || result.assets.length === 0) {
+    return null;
+  }
+
+  const asset = result.assets[0];
+  return validateThumbnailAsset({
+    name: asset.name || `thumbnail_${Date.now()}.jpg`,
+    size: asset.size ?? asset.file?.size ?? 0,
+    type: asset.mimeType ?? asset.file?.type ?? 'image/jpeg',
+    uri: asset.uri,
+    file: asset.file,
+  });
+}
+
+/**
+ * Mengunggah gambar thumbnail dari perangkat Admin ke Supabase Storage bucket `health-education`
+ * dan mengembalikan URL publik gambar tersebut untuk disimpan di `health_education.image_url`.
+ */
+export async function uploadEducationThumbnail(
+  fileObj: SelectedEducationThumbnail
+): Promise<string> {
+  const validated = await validateThumbnailAsset(fileObj);
+  const { ext } = resolveThumbnailExtAndMime(validated.name, validated.type);
+  const baseName =
+    validated.name
+      .replace(/\.[^/.]+$/, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 40) || 'thumbnail';
+  const storagePath = `thumbnails/${Date.now()}_${baseName}.${ext || 'jpg'}`;
+
+  let uploadBody: File | Blob | ArrayBuffer;
+  if (validated.file) {
+    uploadBody = validated.file;
+  } else {
+    const response = await fetch(validated.uri);
+    if (!response.ok) {
+      throw new Error('Gagal membaca file gambar dari perangkat.');
+    }
+    uploadBody = await response.arrayBuffer();
+  }
+
+  const { error } = await supabase.storage
+    .from(EDUCATION_THUMBNAIL_BUCKET)
+    .upload(storagePath, uploadBody, {
+      contentType: validated.type,
+      upsert: false,
+    });
+
+  if (error) {
+    if (error.message.toLowerCase().includes('bucket not found')) {
+      throw new Error(
+        'Bucket Storage "health-education" belum tersedia. Jalankan supabase/sql/15_education_thumbnail_storage.sql di Supabase.'
+      );
+    }
+    throw new Error(`Gagal mengunggah thumbnail: ${error.message}`);
+  }
+
+  const { data } = supabase.storage
+    .from(EDUCATION_THUMBNAIL_BUCKET)
+    .getPublicUrl(storagePath);
+
+  if (!data?.publicUrl) {
+    throw new Error('URL thumbnail hasil unggahan tidak ditemukan.');
+  }
+
+  return data.publicUrl;
 }
 
 /**

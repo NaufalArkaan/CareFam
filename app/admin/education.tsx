@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   RefreshControl,
   Alert,
+  Image,
   Platform,
   ScrollView,
 } from 'react-native';
@@ -22,6 +23,10 @@ import {
   updateArticle,
   deleteArticle,
   sendEducationArticlePushNotification,
+  pickEducationThumbnailFromGallery,
+  pickEducationThumbnailFromFile,
+  uploadEducationThumbnail,
+  SelectedEducationThumbnail,
 } from '../../services/educationService';
 import {
   ArticleStatus,
@@ -70,6 +75,10 @@ export default function AdminEducationScreen() {
   const [formContent, setFormContent] = useState('');
   const [formAuthor, setFormAuthor] = useState('Tim Medis CareFam');
   const [formImageUrl, setFormImageUrl] = useState('');
+  const [thumbnailMode, setThumbnailMode] = useState<'url' | 'upload'>('url');
+  const [selectedThumbnail, setSelectedThumbnail] =
+    useState<SelectedEducationThumbnail | null>(null);
+  const [isPickingThumbnail, setIsPickingThumbnail] = useState(false);
   const [formStatus, setFormStatus] = useState<ArticleStatus>('published');
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -154,6 +163,8 @@ export default function AdminEducationScreen() {
     setFormContent('');
     setFormAuthor('Tim Medis CareFam');
     setFormImageUrl('');
+    setThumbnailMode('url');
+    setSelectedThumbnail(null);
     setFormStatus('published');
     setFormError(null);
     setIsFormModalVisible(true);
@@ -168,9 +179,35 @@ export default function AdminEducationScreen() {
     setFormContent(article.content);
     setFormAuthor(article.author_name || 'Tim Medis CareFam');
     setFormImageUrl(article.image_url || '');
+    setThumbnailMode('url');
+    setSelectedThumbnail(null);
     setFormStatus(article.status);
     setFormError(null);
     setIsFormModalVisible(true);
+  };
+
+  const handlePickThumbnail = async (source: 'gallery' | 'file') => {
+    if (isPickingThumbnail || isSubmitting) return;
+    setFormError(null);
+    setIsPickingThumbnail(true);
+    try {
+      const picked =
+        source === 'gallery'
+          ? await pickEducationThumbnailFromGallery()
+          : await pickEducationThumbnailFromFile();
+      if (picked) {
+        setSelectedThumbnail(picked);
+        setThumbnailMode('upload');
+      }
+    } catch (err: unknown) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal memilih gambar thumbnail dari perangkat.'
+      );
+    } finally {
+      setIsPickingThumbnail(false);
+    }
   };
 
   // Buka Detail / Baca Modal
@@ -198,6 +235,11 @@ export default function AdminEducationScreen() {
     setIsSubmitting(true);
 
     try {
+      let resolvedImageUrl: string | null = formImageUrl.trim() || null;
+      if (thumbnailMode === 'upload' && selectedThumbnail) {
+        resolvedImageUrl = await uploadEducationThumbnail(selectedThumbnail);
+      }
+
       if (editingArticle) {
         // Operasi UPDATE
         const updated = await updateArticle(editingArticle.id, {
@@ -206,7 +248,7 @@ export default function AdminEducationScreen() {
           summary: formSummary.trim(),
           content: formContent.trim(),
           author_name: formAuthor.trim() || null,
-          image_url: formImageUrl.trim() || null,
+          image_url: resolvedImageUrl,
           status: formStatus,
         });
 
@@ -231,7 +273,7 @@ export default function AdminEducationScreen() {
           summary: formSummary.trim(),
           content: formContent.trim(),
           author_name: formAuthor.trim() || 'Tim Medis CareFam',
-          image_url: formImageUrl.trim() || null,
+          image_url: resolvedImageUrl,
           status: formStatus,
         });
 
@@ -892,18 +934,182 @@ export default function AdminEducationScreen() {
                 />
               </View>
 
-              {/* Input Gambar URL */}
+              {/* Input Gambar Thumbnail (URL atau Unggah File dari Perangkat) */}
               <View style={styles.formGroup}>
-                <Text style={styles.formLabel}>Tautan Gambar Thumbnail (Opsional)</Text>
-                <TextInput
-                  style={styles.formInput}
-                  placeholder="https://images.unsplash.com/..."
-                  placeholderTextColor={adminColors.textMuted}
-                  value={formImageUrl}
-                  onChangeText={setFormImageUrl}
-                  keyboardType="url"
-                  autoCapitalize="none"
-                />
+                <Text style={styles.formLabel}>Gambar Thumbnail (Opsional)</Text>
+
+                <View style={styles.thumbnailModeRow}>
+                  <Pressable
+                    style={[
+                      styles.thumbnailModeBtn,
+                      thumbnailMode === 'url' && styles.thumbnailModeBtnActive,
+                    ]}
+                    onPress={() => setThumbnailMode('url')}
+                  >
+                    <Ionicons
+                      name="link-outline"
+                      size={15}
+                      color={
+                        thumbnailMode === 'url'
+                          ? '#7C3AED'
+                          : adminColors.textSecondary
+                      }
+                    />
+                    <Text
+                      style={[
+                        styles.thumbnailModeText,
+                        thumbnailMode === 'url' &&
+                          styles.thumbnailModeTextActive,
+                      ]}
+                    >
+                      Tautan URL
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    style={[
+                      styles.thumbnailModeBtn,
+                      thumbnailMode === 'upload' &&
+                        styles.thumbnailModeBtnActive,
+                    ]}
+                    onPress={() => setThumbnailMode('upload')}
+                  >
+                    <Ionicons
+                      name="cloud-upload-outline"
+                      size={15}
+                      color={
+                        thumbnailMode === 'upload'
+                          ? '#7C3AED'
+                          : adminColors.textSecondary
+                      }
+                    />
+                    <Text
+                      style={[
+                        styles.thumbnailModeText,
+                        thumbnailMode === 'upload' &&
+                          styles.thumbnailModeTextActive,
+                      ]}
+                    >
+                      Unggah dari Perangkat
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {thumbnailMode === 'url' ? (
+                  <TextInput
+                    style={styles.formInput}
+                    placeholder="https://images.unsplash.com/..."
+                    placeholderTextColor={adminColors.textMuted}
+                    value={formImageUrl}
+                    onChangeText={(val) => {
+                      setFormImageUrl(val);
+                      if (selectedThumbnail) setSelectedThumbnail(null);
+                    }}
+                    keyboardType="url"
+                    autoCapitalize="none"
+                  />
+                ) : (
+                  <View style={styles.thumbnailUploadBtnRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Pilih gambar thumbnail dari galeri"
+                      style={styles.thumbnailPickBtn}
+                      disabled={isPickingThumbnail || isSubmitting}
+                      onPress={() => {
+                        void handlePickThumbnail('gallery');
+                      }}
+                    >
+                      <Ionicons
+                        name="images-outline"
+                        size={17}
+                        color="#7C3AED"
+                      />
+                      <Text style={styles.thumbnailPickBtnText}>
+                        Pilih dari Galeri
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Pilih file gambar thumbnail dari perangkat"
+                      style={styles.thumbnailPickBtn}
+                      disabled={isPickingThumbnail || isSubmitting}
+                      onPress={() => {
+                        void handlePickThumbnail('file');
+                      }}
+                    >
+                      <Ionicons
+                        name="folder-open-outline"
+                        size={17}
+                        color="#7C3AED"
+                      />
+                      <Text style={styles.thumbnailPickBtnText}>
+                        Pilih File Gambar
+                      </Text>
+                    </Pressable>
+                  </View>
+                )}
+
+                {isPickingThumbnail ? (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                      marginTop: 8,
+                    }}
+                  >
+                    <ActivityIndicator size="small" color="#7C3AED" />
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: adminColors.textSecondary,
+                      }}
+                    >
+                      Memproses gambar terpilih...
+                    </Text>
+                  </View>
+                ) : null}
+
+                {(thumbnailMode === 'upload' && selectedThumbnail) ||
+                (thumbnailMode === 'url' && formImageUrl.trim().length > 0) ? (
+                  <View style={styles.thumbnailPreviewCard}>
+                    <Image
+                      source={{
+                        uri:
+                          thumbnailMode === 'upload' && selectedThumbnail
+                            ? selectedThumbnail.uri
+                            : formImageUrl.trim(),
+                      }}
+                      style={styles.thumbnailPreviewImage}
+                      resizeMode="cover"
+                    />
+                    <View style={styles.thumbnailPreviewFooter}>
+                      <Text style={styles.thumbnailFileName} numberOfLines={1}>
+                        {thumbnailMode === 'upload' && selectedThumbnail
+                          ? selectedThumbnail.name
+                          : formImageUrl.trim()}
+                      </Text>
+                      <Pressable
+                        style={styles.thumbnailRemoveBtn}
+                        onPress={() => {
+                          if (thumbnailMode === 'upload') {
+                            setSelectedThumbnail(null);
+                          } else {
+                            setFormImageUrl('');
+                          }
+                        }}
+                      >
+                        <Ionicons
+                          name="trash-outline"
+                          size={13}
+                          color="#DC2626"
+                        />
+                        <Text style={styles.thumbnailRemoveBtnText}>Hapus</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
               </View>
 
               {/* Tombol Aksi Form */}
