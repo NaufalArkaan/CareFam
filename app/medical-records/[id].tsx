@@ -1,7 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Image,
   Linking,
   Platform,
   Pressable,
@@ -9,96 +13,81 @@ import {
   Text,
   View,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import { Header } from '../../components/common/Header';
-import { colors, spacing, radius } from '../../constants/theme';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { RECORD_TYPE_CONFIG } from '../../components/medical/MedicalRecordForm';
 import {
+  deleteMedicalRecord,
   getMedicalRecordDetail,
   getMedicalRecordFileUrl,
+  isImageAttachment,
   parseMedicalNotes,
 } from '../../services/medicalRecordService';
-import { AdminMedicalRecord, RecordType } from '../../types/admin';
-import { styles } from '../../styles/userMedicalRecords.styles';
+import {
+  medicalColors,
+  styles,
+} from '../../styles/userMedicalRecords.styles';
+import type { AdminMedicalRecord } from '../../types/admin';
+import {
+  triggerErrorHaptic,
+  triggerLightImpact,
+  triggerSuccessHaptic,
+} from '../../utils/haptics';
 
-const getBadgeStyle = (type: RecordType) => {
-  switch (type) {
-    case 'lab_result':
-      return { bg: '#EDE9FE', text: '#7C3AED', label: 'Hasil Lab' };
-    case 'prescription':
-      return { bg: '#FEF3C7', text: '#D97706', label: 'Resep Obat' };
-    case 'diagnosis':
-      return { bg: '#CCFBF1', text: '#0D9488', label: 'Diagnosis' };
-    case 'vaccine':
-      return { bg: '#DBEAFE', text: '#2563EB', label: 'Vaksin' };
-    case 'checkup':
-      return { bg: '#E0E7FF', text: '#4F46E5', label: 'Check-up' };
-    case 'other':
-    default:
-      return { bg: '#F1F5F9', text: '#475569', label: 'Lainnya' };
+function formatDetailDate(dateStr: string): string {
+  try {
+    return new Date(dateStr).toLocaleDateString('id-ID', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    });
+  } catch {
+    return dateStr;
   }
-};
+}
 
 export default function UserMedicalRecordDetailScreen() {
   const router = useRouter();
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const insets = useSafeAreaInsets();
+  const { id } = useLocalSearchParams<{ id?: string }>();
+  const recordId = id ? String(id).trim() : '';
 
   const [record, setRecord] = useState<AdminMedicalRecord | null>(null);
+  const [signedPreviewUrl, setSignedPreviewUrl] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isFileOpening, setIsFileOpening] = useState<boolean>(false);
+  const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
-  useEffect(() => {
-    let isMounted = true;
-    if (id) {
-      getMedicalRecordDetail(id)
-        .then((data) => {
-          if (isMounted) setRecord(data);
-        })
-        .finally(() => {
-          if (isMounted) setIsLoading(false);
-        });
+  const loadDetail = useCallback(async () => {
+    if (!recordId) {
+      setIsLoading(false);
+      return;
     }
-    return () => {
-      isMounted = false;
-    };
-  }, [id]);
-
-  const handleOpenFile = async (attachmentUrl: string | null) => {
-    if (!attachmentUrl) return;
-    setIsFileOpening(true);
+    setIsLoading(true);
     try {
-      const url = await getMedicalRecordFileUrl(attachmentUrl);
-      if (!url) throw new Error('Gagal membuat tautan akses berkas.');
-
-      if (Platform.OS === 'web') {
-        window.open(url, '_blank');
+      const data = await getMedicalRecordDetail(recordId);
+      setRecord(data);
+      if (
+        data?.attachment_url &&
+        isImageAttachment(data.file_name, data.attachment_mime_type)
+      ) {
+        const signed = await getMedicalRecordFileUrl(data.attachment_url);
+        setSignedPreviewUrl(signed);
       } else {
-        const canOpen = await Linking.canOpenURL(url);
-        if (canOpen) await Linking.openURL(url);
-        else Alert.alert('Informasi', 'Perangkat tidak dapat membuka tautan ini.');
+        setSignedPreviewUrl(null);
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Gagal mengakses dokumen medis.';
-      if (Platform.OS === 'web') window.alert(msg);
-      else Alert.alert('Gagal Mengakses Berkas', msg);
     } finally {
-      setIsFileOpening(false);
+      setIsLoading(false);
     }
-  };
+  }, [recordId]);
 
-  const formatDate = (dateStr: string) => {
-    try {
-      const d = new Date(dateStr);
-      return d.toLocaleDateString('id-ID', {
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-      });
-    } catch {
-      return dateStr;
-    }
-  };
+  useFocusEffect(
+    useCallback(() => {
+      void loadDetail();
+    }, [loadDetail])
+  );
 
   const handleBack = () => {
+    void triggerLightImpact();
     if (router.canGoBack()) {
       router.back();
     } else {
@@ -106,290 +95,381 @@ export default function UserMedicalRecordDetailScreen() {
     }
   };
 
-  if (isLoading) {
-    return (
-      <View style={styles.container}>
-        <Header
-          title="Rincian Rekam Medis"
-          subtitle="Memuat informasi dokumen..."
-          backgroundColor={colors.primary}
-        />
-        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={{ marginTop: 12, color: colors.muted }}>
-            Mengambil data rekam medis...
-          </Text>
-        </View>
-      </View>
-    );
-  }
+  const handleOpenFile = async () => {
+    if (!record?.attachment_url || isFileOpening) return;
+    setIsFileOpening(true);
+    try {
+      const signedUrl = await getMedicalRecordFileUrl(record.attachment_url);
+      if (!signedUrl) {
+        throw new Error(
+          'Tautan akses privat tidak dapat dibuat. Pastikan Anda memiliki izin atau berkas sudah terunggah.'
+        );
+      }
 
-  if (!record) {
-    return (
-      <View style={styles.container}>
-        <Header
-          title="Rincian Rekam Medis"
-          subtitle="Dokumen tidak ditemukan"
-          backgroundColor={colors.primary}
-        />
-        <View style={styles.scrollContent}>
-          <View style={styles.navigationBar}>
-            <Pressable style={styles.backButton} onPress={handleBack}>
-              <Text style={styles.backButtonText}>← Kembali ke Daftar</Text>
-            </Pressable>
-          </View>
-          <View style={styles.emptyContainer}>
-            <Text style={styles.emptyIcon}>❓</Text>
-            <Text style={styles.emptyTitle}>Berkas Tidak Ditemukan</Text>
-            <Text style={styles.emptyDescription}>
-              Rekam medis dengan ID tersebut tidak ditemukan pada akun Anda.
-            </Text>
-            <Pressable
-              style={styles.addButton}
-              onPress={() => router.replace('/medical-records')}
-            >
-              <Text style={styles.addButtonText}>Kembali ke Daftar Rekam Medis</Text>
-            </Pressable>
-          </View>
-        </View>
-      </View>
-    );
-  }
+      if (Platform.OS === 'web') {
+        window.open(signedUrl, '_blank');
+      } else {
+        const canOpen = await Linking.canOpenURL(signedUrl);
+        if (canOpen) {
+          await Linking.openURL(signedUrl);
+        } else {
+          Alert.alert(
+            'Tidak Dapat Membuka',
+            'Perangkat tidak menemukan aplikasi pembuka berkas.'
+          );
+        }
+      }
+    } catch (err: unknown) {
+      void triggerErrorHaptic();
+      const msg =
+        err instanceof Error ? err.message : 'Gagal mengakses berkas medis.';
+      if (Platform.OS === 'web') window.alert(msg);
+      else Alert.alert('Gagal Membuka Berkas', msg);
+    } finally {
+      setIsFileOpening(false);
+    }
+  };
 
-  const badge = getBadgeStyle(record.record_type);
-  const parsed = parseMedicalNotes(record.diagnosis_notes);
+  const handleDelete = () => {
+    if (!record || isDeleting) return;
+
+    const executeDelete = async () => {
+      setIsDeleting(true);
+      try {
+        await deleteMedicalRecord(record.id);
+        void triggerSuccessHaptic();
+        router.replace('/medical-records');
+      } catch (err: unknown) {
+        void triggerErrorHaptic();
+        const msg =
+          err instanceof Error ? err.message : 'Gagal menghapus rekam medis.';
+        if (Platform.OS === 'web') window.alert(msg);
+        else Alert.alert('Gagal Menghapus', msg);
+      } finally {
+        setIsDeleting(false);
+      }
+    };
+
+    if (Platform.OS === 'web') {
+      const ok = window.confirm(
+        `Hapus rekam medis "${record.title}" beserta lampirannya?`
+      );
+      if (ok) void executeDelete();
+      return;
+    }
+
+    Alert.alert(
+      'Hapus Rekam Medis',
+      `Apakah Anda yakin ingin menghapus "${record.title}"?`,
+      [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Hapus',
+          style: 'destructive',
+          onPress: () => {
+            void executeDelete();
+          },
+        },
+      ]
+    );
+  };
+
+  const typeCfg =
+    RECORD_TYPE_CONFIG.find((c) => c.key === record?.record_type) ??
+    RECORD_TYPE_CONFIG[RECORD_TYPE_CONFIG.length - 1];
+  const parsed = parseMedicalNotes(record?.diagnosis_notes ?? null);
 
   return (
     <View style={styles.container}>
-      <Header
-        title="Rincian Rekam Medis"
-        subtitle={record.title}
-        backgroundColor={colors.primary}
-      />
+      <View style={styles.headerOuterShadow}>
+        <LinearGradient
+          colors={['#CFE4FA', '#E5F0FC', '#F7FAFE']}
+          locations={[0, 0.56, 1]}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[
+            styles.headerGradient,
+            { paddingTop: Math.max(insets.top + 10, 18) },
+          ]}
+        >
+          <View pointerEvents="none" style={styles.abstractOrbTopRight} />
+          <View pointerEvents="none" style={styles.abstractOrbBottomLeft} />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Navigasi Kembali */}
-        <View style={styles.navigationBar}>
-          <Pressable style={styles.backButton} onPress={handleBack}>
-            <Text style={styles.backButtonText}>← Kembali ke Daftar</Text>
-          </Pressable>
-        </View>
-
-        {/* 1. Seksi Identitas Pasien */}
-        <View style={styles.detailSection}>
-          <Text style={styles.detailSectionHeader}>1. Identitas Pasien</Text>
-          <View style={styles.detailInfoCard}>
-            <View style={styles.detailRow}>
-              <Text style={styles.detailRowLabel}>Nama Pasien</Text>
-              <Text style={styles.detailRowValue}>👤 {record.patient_name}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.detailRowLabel}>Hubungan Keluarga</Text>
-              <Text style={styles.detailRowValue}>{record.relationship || 'Anggota'}</Text>
-            </View>
+          <View style={styles.headerTopRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Kembali"
+              style={({ pressed }) => [
+                styles.headerBackBtn,
+                pressed && { opacity: 0.78 },
+              ]}
+              onPress={handleBack}
+            >
+              <Ionicons
+                name="arrow-back"
+                size={16}
+                color={medicalColors.navy}
+              />
+              <Text style={styles.headerBackText}>Kembali</Text>
+            </Pressable>
           </View>
-        </View>
 
-        {/* 2. Seksi Informasi Pemeriksaan */}
-        <View style={styles.detailSection}>
-          <Text style={styles.detailSectionHeader}>2. Informasi Pemeriksaan</Text>
-          <View style={styles.detailInfoCard}>
-            <View style={styles.detailRow}>
-              <Text style={styles.detailRowLabel}>Judul Pemeriksaan</Text>
-              <Text style={styles.detailRowValue}>{record.title}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.detailRowLabel}>Kategori Dokumen</Text>
-              <View style={[styles.badge, { backgroundColor: badge.bg }]}>
-                <Text style={[styles.badgeText, { color: badge.text }]}>
-                  {badge.label}
+          <Text style={styles.headerTitle} numberOfLines={2}>
+            {record ? record.title : 'Rincian Rekam Medis'}
+          </Text>
+          {record ? (
+            <Text style={styles.headerSubtitle}>
+              {record.patient_name} • {formatDetailDate(record.record_date)}
+            </Text>
+          ) : null}
+        </LinearGradient>
+      </View>
+
+      <ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: Math.max(insets.bottom + 28, 36) },
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        {isLoading ? (
+          <View style={styles.stateCard}>
+            <ActivityIndicator size="large" color={medicalColors.secondary} />
+            <Text style={styles.stateDesc}>Memuat rincian rekam medis...</Text>
+          </View>
+        ) : !record ? (
+          <View style={styles.stateCard}>
+            <Text style={styles.stateTitle}>Berkas Tidak Ditemukan</Text>
+            <Text style={styles.stateDesc}>
+              Rekam medis tidak tersedia atau tidak berada dalam otorisasi keluarga Anda.
+            </Text>
+            <Pressable
+              style={styles.primaryBtn}
+              onPress={() => router.replace('/medical-records')}
+            >
+              <Text style={styles.primaryBtnText}>Kembali ke Daftar</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <>
+            {/* Informasi Dasar */}
+            <View style={styles.detailSectionCard}>
+              <Text style={styles.detailSectionLabel}>Informasi Pemeriksaan</Text>
+              <View style={styles.detailRow}>
+                <Text style={styles.detailRowLabel}>Pasien</Text>
+                <Text style={styles.detailRowValue}>
+                  {record.patient_name} ({record.relationship || 'Keluarga'})
+                </Text>
+              </View>
+              <View style={styles.detailRow}>
+                <Text style={styles.detailRowLabel}>Kategori</Text>
+                <View
+                  style={[styles.recordTypePill, { backgroundColor: typeCfg.bg }]}
+                >
+                  <Text
+                    style={[
+                      styles.recordTypePillText,
+                      { color: typeCfg.color },
+                    ]}
+                  >
+                    {typeCfg.label}
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.detailRow}>
+                <Text style={styles.detailRowLabel}>Tanggal</Text>
+                <Text style={styles.detailRowValue}>
+                  {formatDetailDate(record.record_date)}
+                </Text>
+              </View>
+              <View style={[styles.detailRow, { borderBottomWidth: 0 }]}>
+                <Text style={styles.detailRowLabel}>Dokter / Faskes</Text>
+                <Text style={styles.detailRowValue}>
+                  {record.doctor_or_facility || '-'}
                 </Text>
               </View>
             </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.detailRowLabel}>Tanggal Pemeriksaan</Text>
-              <Text style={styles.detailRowValue}>📅 {formatDate(record.record_date)}</Text>
-            </View>
-            {record.doctor_or_facility ? (
-              <View style={styles.detailRow}>
-                <Text style={styles.detailRowLabel}>Dokter / Faskes</Text>
-                <Text style={styles.detailRowValue}>🏥 {record.doctor_or_facility}</Text>
-              </View>
-            ) : null}
-            <View style={[styles.detailRow, { borderBottomWidth: 0 }]}>
-              <Text style={styles.detailRowLabel}>Waktu Input ke Sistem</Text>
-              <Text style={styles.detailRowValue}>{formatDate(record.created_at)}</Text>
-            </View>
-          </View>
-        </View>
 
-        {/* 3. Seksi Informasi Kesehatan dari Pengguna (Keluhan) */}
-        <View style={styles.detailSection}>
-          <Text style={styles.detailSectionHeader}>
-            3. Informasi yang Dilaporkan Pengguna
-          </Text>
-          <View style={styles.detailInfoCard}>
+            {/* Keluhan Pasien */}
             {parsed.userComplaints ? (
-              <View>
-                <Text style={{ fontSize: 13, color: '#1E3A8A', lineHeight: 20 }}>
+              <View style={styles.detailSectionCard}>
+                <Text style={styles.detailSectionLabel}>Keluhan Pasien</Text>
+                <Text style={styles.detailNoteText}>
                   {parsed.userComplaints}
                 </Text>
-                <Text
-                  style={{
-                    fontSize: 11,
-                    color: colors.muted,
-                    marginTop: 8,
-                    fontStyle: 'italic',
-                  }}
-                >
-                  *Catatan gejala dan kondisi yang dilaporkan mandiri oleh pasien/keluarga.
+              </View>
+            ) : null}
+
+            {/* Hasil Pemeriksaan & Diagnosis */}
+            <View style={styles.detailSectionCard}>
+              <Text style={styles.detailSectionLabel}>
+                Hasil Pemeriksaan & Diagnosis
+              </Text>
+              <Text style={styles.detailNoteText}>
+                {parsed.clinicalDiagnosis ||
+                  'Belum ada catatan diagnosis yang dimasukkan.'}
+              </Text>
+
+              {parsed.labMetrics && parsed.labMetrics.length > 0 ? (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {parsed.labMetrics.map((met, idx) => (
+                    <View
+                      key={idx}
+                      style={{
+                        backgroundColor: met.isAbnormal ? '#FEF2F2' : '#EAF7EE',
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: 8,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: '700',
+                          color: met.isAbnormal ? '#B91C1C' : '#15803D',
+                        }}
+                      >
+                        {met.label}: {met.value}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+
+            {/* Rekomendasi */}
+            {parsed.recommendations ? (
+              <View style={styles.detailSectionCard}>
+                <Text style={styles.detailSectionLabel}>Rekomendasi Medis</Text>
+                <Text style={styles.detailNoteText}>
+                  {parsed.recommendations}
                 </Text>
               </View>
-            ) : (
-              <Text style={{ fontSize: 13, color: colors.muted, fontStyle: 'italic' }}>
-                Tidak ada keluhan khusus yang dicatatkan saat pengunggahan berkas.
-              </Text>
-            )}
-          </View>
-        </View>
+            ) : null}
 
-        {/* 4. Seksi Hasil Pemeriksaan & Diagnosis Dokter */}
-        <View style={styles.detailSection}>
-          <Text style={styles.detailSectionHeader}>
-            4. Hasil Pemeriksaan & Diagnosis Dokter
-          </Text>
-          <View
-            style={[
-              styles.detailInfoCard,
-              { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' },
-            ]}
-          >
-            {parsed.clinicalDiagnosis ? (
-              <View>
-                <Text style={{ fontSize: 13.5, color: '#166534', lineHeight: 21, fontWeight: '500' }}>
-                  {parsed.clinicalDiagnosis}
-                </Text>
+            {/* Lampiran Medis */}
+            <View style={styles.detailSectionCard}>
+              <Text style={styles.detailSectionLabel}>Lampiran Dokumen</Text>
+              {record.attachment_url ? (
+                <View style={{ gap: 10 }}>
+                  {signedPreviewUrl ? (
+                    <Image
+                      source={{ uri: signedPreviewUrl }}
+                      style={styles.attachmentPreviewImage}
+                      resizeMode="cover"
+                    />
+                  ) : null}
 
-                {/* Grid Nilai Laboratorium Terstruktur */}
-                {parsed.labMetrics && parsed.labMetrics.length > 0 ? (
-                  <View style={{ marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: '#DCFCE7' }}>
-                    <Text style={{ fontSize: 11, fontWeight: 'bold', color: '#15803D', marginBottom: 6 }}>
-                      NILAI PENGUKURAN LABORATORIUM:
-                    </Text>
-                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                      {parsed.labMetrics.map((met, idx) => (
-                        <View
-                          key={idx}
-                          style={{
-                            backgroundColor: met.isAbnormal ? '#FEF2F2' : '#FFFFFF',
-                            borderColor: met.isAbnormal ? '#FCA5A5' : '#86EFAC',
-                            borderWidth: 1,
-                            paddingHorizontal: 8,
-                            paddingVertical: 4,
-                            borderRadius: 6,
-                          }}
-                        >
-                          <Text
-                            style={{
-                              fontSize: 11,
-                              fontWeight: 'bold',
-                              color: met.isAbnormal ? '#B91C1C' : '#15803D',
-                            }}
-                          >
-                            {met.label}: {met.value}
-                          </Text>
-                        </View>
-                      ))}
+                  <View style={styles.attachmentFileRow}>
+                    <View style={styles.formGroupIcon}>
+                      <Ionicons
+                        name={
+                          isImageAttachment(
+                            record.file_name,
+                            record.attachment_mime_type
+                          )
+                            ? 'image-outline'
+                            : 'document-text-outline'
+                        }
+                        size={18}
+                        color={medicalColors.secondary}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.attachmentFileName} numberOfLines={1}>
+                        {record.file_name || 'Berkas Medis'}
+                      </Text>
+                      <Text style={styles.attachmentFileMeta}>
+                        Disimpan di private storage terotorisasi
+                      </Text>
                     </View>
                   </View>
-                ) : null}
-              </View>
-            ) : (
-              <View style={{ paddingVertical: 4 }}>
-                <Text style={{ fontSize: 13, color: '#166534', fontWeight: 'bold' }}>
-                  ℹ️ Belum ada hasil analisis
-                </Text>
-                <Text style={{ fontSize: 12, color: '#4ADE80', marginTop: 2 }}>
-                  Dokumen ini belum memiliki catatan diagnosis atau masih menunggu hasil pemeriksaan laboratorium.
-                </Text>
-              </View>
-            )}
-          </View>
-        </View>
 
-        {/* 5. Seksi Rekomendasi Medis / Tindak Lanjut */}
-        <View style={styles.detailSection}>
-          <Text style={styles.detailSectionHeader}>
-            5. Rekomendasi & Tindak Lanjut Tenaga Medis
-          </Text>
-          <View style={styles.detailInfoCard}>
-            {parsed.recommendations ? (
-              <Text style={{ fontSize: 13, color: colors.text, lineHeight: 20 }}>
-                {parsed.recommendations}
-              </Text>
-            ) : (
-              <Text style={{ fontSize: 12.5, color: colors.muted, fontStyle: 'italic' }}>
-                Belum ada instruksi tindak lanjut atau rekomendasi khusus yang tercatat.
-              </Text>
-            )}
-          </View>
-        </View>
-
-        {/* 6. Dokumen Asli */}
-        <View style={styles.detailSection}>
-          <Text style={styles.detailSectionHeader}>6. Dokumen Asli</Text>
-          <View style={styles.detailInfoCard}>
-            {record.attachment_url ? (
-              <View>
-                <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12, gap: 8 }}>
-                  <Text style={{ fontSize: 24 }}>📄</Text>
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: 13, fontWeight: 'bold', color: colors.text }}>
-                      {record.file_name || 'Berkas Rekam Medis'}
-                    </Text>
-                    <Text style={{ fontSize: 11, color: colors.muted }}>
-                      Tersimpan secara aman di Supabase Storage
-                    </Text>
-                  </View>
+                  <Pressable
+                    style={styles.primaryBtn}
+                    onPress={() => {
+                      void handleOpenFile();
+                    }}
+                    disabled={isFileOpening}
+                  >
+                    {isFileOpening ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <>
+                        <Ionicons
+                          name="open-outline"
+                          size={16}
+                          color="#FFFFFF"
+                        />
+                        <Text style={styles.primaryBtnText}>
+                          Buka Berkas Privat
+                        </Text>
+                      </>
+                    )}
+                  </Pressable>
                 </View>
+              ) : (
+                <Text style={styles.detailRowLabel}>
+                  Tidak ada lampiran berkas digital.
+                </Text>
+              )}
+            </View>
 
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Buka atau unduh dokumen"
-                  style={[styles.addButton, { justifyContent: 'center' }]}
-                  onPress={() => handleOpenFile(record.attachment_url)}
-                  disabled={isFileOpening}
-                >
-                  {isFileOpening ? (
-                    <ActivityIndicator size="small" color={colors.surface} />
-                  ) : (
-                    <Text style={styles.addButtonText}>📄 Buka / Unduh Berkas Medis</Text>
-                  )}
-                </Pressable>
-              </View>
-            ) : (
-              <Text style={{ fontSize: 12.5, color: colors.muted }}>
-                Tidak ada berkas digital yang dilampirkan pada rekam medis ini.
+            {/* Aksi Edit & Hapus */}
+            <View style={styles.detailActionRow}>
+              <Pressable
+                style={styles.editActionBtn}
+                onPress={() => {
+                  void triggerLightImpact();
+                  router.push({
+                    pathname: '/medical-records/edit',
+                    params: { id: record.id },
+                  });
+                }}
+              >
+                <Ionicons
+                  name="create-outline"
+                  size={17}
+                  color={medicalColors.navy}
+                />
+                <Text style={styles.editActionBtnText}>Edit Berkas</Text>
+              </Pressable>
+
+              <Pressable
+                style={styles.deleteActionBtn}
+                disabled={isDeleting}
+                onPress={handleDelete}
+              >
+                {isDeleting ? (
+                  <ActivityIndicator
+                    size="small"
+                    color={medicalColors.danger}
+                  />
+                ) : (
+                  <>
+                    <Ionicons
+                      name="trash-outline"
+                      size={17}
+                      color={medicalColors.danger}
+                    />
+                    <Text style={styles.deleteActionBtnText}>Hapus</Text>
+                  </>
+                )}
+              </Pressable>
+            </View>
+
+            <View style={styles.privacyBox}>
+              <Ionicons
+                name="lock-closed-outline"
+                size={16}
+                color={medicalColors.secondary}
+              />
+              <Text style={styles.privacyText}>
+                Dokumen medis ini bersifat privat dan hanya dapat diakses oleh akun keluarga yang berwenang melalui Signed URL berbatas waktu.
               </Text>
-            )}
-          </View>
-        </View>
-
-        {/* Disklaimer Medis */}
-        <View
-          style={{
-            backgroundColor: '#EFF6FF',
-            padding: spacing.md,
-            borderRadius: radius.md,
-            borderWidth: 1,
-            borderColor: '#BFDBFE',
-            marginTop: 8,
-          }}
-        >
-          <Text style={{ fontSize: 12, color: '#1E40AF', lineHeight: 18 }}>
-            🔒 <Text style={{ fontWeight: 'bold' }}>Perhatian Privasi Medis:</Text> Arsip ini dilindungi oleh Row Level Security (RLS). Hanya anggota keluarga yang berwenang dan dokter pemeriksa yang memiliki izin resmi yang dapat mengakses riwayat kesehatan ini.
-          </Text>
-        </View>
+            </View>
+          </>
+        )}
       </ScrollView>
     </View>
   );

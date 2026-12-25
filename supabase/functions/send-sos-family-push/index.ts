@@ -1,16 +1,17 @@
 // Supabase Edge Function: send-sos-family-push
 // Mendukung dua aksi terverifikasi:
-// 1. action = 'activate' (default): Mengirim notifikasi push SOS ke anggota keluarga terverifikasi
-//    yang memiliki user_id tertaut, persetujuan opt-in, dan ExponentPushToken valid.
+// 1. action = 'activate' (default): Mengirim notifikasi push SOS ke seluruh perangkat aktif
+//    anggota keluarga terverifikasi yang memiliki user_id tertaut, persetujuan opt-in, dan token valid.
 // 2. action = 'ended': Mengirim pembaruan bahwa pengguna telah mengakhiri/membatalkan status SOS
 //    kepada anggota keluarga yang sebelumnya menerima peringatan sungguhan — TANPA mengklaim
 //    pengguna sudah aman secara medis.
 //
 // Aturan keamanan & privasi:
 // - SUPABASE_SERVICE_ROLE_KEY hanya dibaca dari environment server Deno.
+// - Mematuhi pengaturan global `public.system_settings` (`sos_global_simulation_mode`, `sos_allow_family_push`).
 // - Menolak pengiriman apabila sos_requests.is_test_mode = true.
 // - Isi notifikasi lock-screen ringkas tanpa catatan klinis sensitif maupun koordinat GPS.
-// - Tidak pernah menghubungi rumah sakit, ambulans, atau layanan darurat eksternal.
+// - Menangani token kedaluwarsa (DeviceNotRegistered) secara otomatis.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -19,6 +20,11 @@ interface SendSosPushPayload {
   sosRequestId?: string;
   recipientMemberIds?: string[];
   endedStatus?: 'resolved' | 'cancelled';
+}
+
+interface ExpoPushTicket {
+  status?: 'ok' | 'error';
+  details?: { error?: string };
 }
 
 const EXPO_PUSH_ENDPOINT = 'https://exp.host/--/api/v2/push/send';
@@ -37,6 +43,120 @@ function jsonResponse(body: Record<string, unknown>, status = 200): Response {
       'Content-Type': 'application/json',
     },
   });
+}
+
+async function collectActiveTokensForUsers(
+  adminClient: ReturnType<typeof createClient>,
+  userIds: string[]
+): Promise<{ userIdsWithTokens: string[]; tokens: string[] }> {
+  if (userIds.length === 0) {
+    return { userIdsWithTokens: [], tokens: [] };
+  }
+
+  const { data: prefRows } = await adminClient
+    .from('user_notification_preferences')
+    .select('user_id, expo_push_token, sos_notifications_consent')
+    .in('user_id', userIds)
+    .eq('sos_notifications_consent', true);
+
+  const consentedRows = prefRows ?? [];
+  const consentedUserIds = consentedRows.map(
+    (r: { user_id: string }) => r.user_id
+  );
+  if (consentedUserIds.length === 0) {
+    return { userIdsWithTokens: [], tokens: [] };
+  }
+
+  const { data: multiTokenRows } = await adminClient
+    .from('user_push_tokens')
+    .select('user_id, expo_push_token')
+    .in('user_id', consentedUserIds)
+    .eq('is_active', true);
+
+  const tokenSet = new Set<string>();
+  const userSet = new Set<string>();
+
+  for (const row of multiTokenRows ?? []) {
+    const typed = row as { user_id: string; expo_push_token: string | null };
+    if (
+      typeof typed.expo_push_token === 'string' &&
+      typed.expo_push_token.startsWith('ExponentPushToken[')
+    ) {
+      tokenSet.add(typed.expo_push_token);
+      userSet.add(typed.user_id);
+    }
+  }
+
+  for (const row of consentedRows) {
+    const typed = row as { user_id: string; expo_push_token: string | null };
+    if (
+      typeof typed.expo_push_token === 'string' &&
+      typed.expo_push_token.startsWith('ExponentPushToken[')
+    ) {
+      tokenSet.add(typed.expo_push_token);
+      userSet.add(typed.user_id);
+    }
+  }
+
+  return {
+    userIdsWithTokens: Array.from(userSet),
+    tokens: Array.from(tokenSet),
+  };
+}
+
+async function sendExpoPushAndCleanTokens(
+  adminClient: ReturnType<typeof createClient>,
+  tokens: string[],
+  buildMessage: (token: string) => Record<string, unknown>
+): Promise<{ sentCount: number; ok: boolean }> {
+  let sentCount = 0;
+  let allRequestsOk = true;
+  const deadTokens: string[] = [];
+
+  for (let i = 0; i < tokens.length; i += 100) {
+    const batch = tokens.slice(i, i + 100);
+    const messages = batch.map(buildMessage);
+
+    const pushRes = await fetch(EXPO_PUSH_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Accept-encoding': 'gzip, deflate',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(messages),
+    });
+
+    if (!pushRes.ok) {
+      allRequestsOk = false;
+      continue;
+    }
+
+    const pushJson = (await pushRes.json()) as { data?: ExpoPushTicket[] };
+    const tickets = Array.isArray(pushJson.data) ? pushJson.data : [];
+
+    tickets.forEach((ticket, idx) => {
+      if (ticket.status === 'ok') {
+        sentCount += 1;
+      } else if (ticket.details?.error === 'DeviceNotRegistered') {
+        const deadToken = batch[idx];
+        if (deadToken) deadTokens.push(deadToken);
+      }
+    });
+  }
+
+  if (deadTokens.length > 0) {
+    await adminClient
+      .from('user_push_tokens')
+      .update({
+        is_active: false,
+        last_error: 'DeviceNotRegistered',
+        updated_at: new Date().toISOString(),
+      })
+      .in('expo_push_token', deadTokens);
+  }
+
+  return { sentCount, ok: allRequestsOk };
 }
 
 Deno.serve(async (req: Request) => {
@@ -86,8 +206,27 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'sosRequestId wajib disertakan.' }, 400);
     }
 
-    // 2. Service role hanya digunakan di sisi server
     const adminClient = createClient(supabaseUrl, serviceRoleKey);
+
+    // 2. Cek pengaturan global dari Admin System Settings
+    const { data: sysSettings } = await adminClient
+      .from('system_settings')
+      .select('sos_global_simulation_mode, sos_allow_family_push')
+      .eq('id', 'global')
+      .maybeSingle();
+
+    if (
+      sysSettings &&
+      (sysSettings.sos_global_simulation_mode === true ||
+        sysSettings.sos_allow_family_push === false)
+    ) {
+      return jsonResponse({
+        sentCount: 0,
+        skippedBySettings: true,
+        message:
+          'Mode Simulasi Global aktif atau push keluarga dinonaktifkan pada System Settings.',
+      });
+    }
 
     const { data: sosRow, error: sosErr } = await adminClient
       .from('sos_requests')
@@ -142,20 +281,12 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      const { data: prefRows } = await adminClient
-        .from('user_notification_preferences')
-        .select('user_id, expo_push_token, sos_notifications_consent')
-        .in('user_id', previouslyNotified)
-        .eq('sos_notifications_consent', true)
-        .not('expo_push_token', 'is', null);
-
-      const validTargets = (prefRows ?? []).filter(
-        (row: { user_id: string; expo_push_token: string | null }) =>
-          typeof row.expo_push_token === 'string' &&
-          row.expo_push_token.startsWith('ExponentPushToken[')
+      const { userIdsWithTokens, tokens } = await collectActiveTokensForUsers(
+        adminClient,
+        previouslyNotified
       );
 
-      if (validTargets.length === 0) {
+      if (tokens.length === 0) {
         return jsonResponse({
           sentCount: 0,
           message:
@@ -168,18 +299,19 @@ Deno.serve(async (req: Request) => {
           ? 'cancelled'
           : 'resolved';
 
-      // Pesan jujur: TIDAK mengklaim pengguna sudah aman secara medis hanya karena tombol STOP ditekan
       const endedBody =
         finalStatus === 'cancelled'
           ? `${safeCallerName} membatalkan sinyal Emergency SOS di CareFam. Silakan tetap konfirmasi kondisi secara langsung bila perlu.`
           : `${safeCallerName} telah mengakhiri status Emergency SOS di CareFam. Silakan tetap pastikan kondisi secara langsung bila perlu.`;
 
-      const messages = validTargets.map(
-        (target: { user_id: string; expo_push_token: string }) => ({
-          to: target.expo_push_token,
+      const dispatch = await sendExpoPushAndCleanTokens(
+        adminClient,
+        tokens,
+        (token) => ({
+          to: token,
           sound: 'default',
           priority: 'high',
-          channelId: 'carefam-reminders',
+          channelId: 'carefam-push-alerts',
           title: 'Pembaruan Status SOS Keluarga',
           body: endedBody,
           data: {
@@ -191,20 +323,10 @@ Deno.serve(async (req: Request) => {
         })
       );
 
-      const pushRes = await fetch(EXPO_PUSH_ENDPOINT, {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Accept-encoding': 'gzip, deflate',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(messages),
-      });
-
-      if (!pushRes.ok) {
+      if (!dispatch.ok) {
         return jsonResponse(
           {
-            sentCount: 0,
+            sentCount: dispatch.sentCount,
             error: 'Expo Push API mengembalikan respons non-2xx.',
           },
           502
@@ -212,8 +334,9 @@ Deno.serve(async (req: Request) => {
       }
 
       return jsonResponse({
-        sentCount: validTargets.length,
-        message: `Pemberitahuan penghentian SOS dikirim ke ${validTargets.length} anggota keluarga.`,
+        sentCount: dispatch.sentCount,
+        notifiedUsersCount: userIdsWithTokens.length,
+        message: `Pemberitahuan penghentian SOS dikirim ke ${userIdsWithTokens.length} anggota keluarga (${dispatch.sentCount} perangkat).`,
       });
     }
 
@@ -234,19 +357,24 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const { data: userFamilies } = await adminClient
-      .from('families')
-      .select('id')
-      .eq('created_by', user.id);
+    // Kumpulkan semua family_id di mana pengguna adalah kepala keluarga ATAU anggota tertaut
+    const [{ data: ownedFamilies }, { data: memberFamilies }] = await Promise.all([
+      adminClient.from('families').select('id').eq('created_by', user.id),
+      adminClient.from('family_members').select('family_id').eq('user_id', user.id),
+    ]);
 
-    const ownedFamilyIds = (userFamilies ?? []).map(
-      (f: { id: string }) => f.id
+    const accessibleFamilyIds = Array.from(
+      new Set([
+        ...(ownedFamilies ?? []).map((f: { id: string }) => f.id),
+        ...(memberFamilies ?? []).map((m: { family_id: string }) => m.family_id),
+      ])
     );
-    if (ownedFamilyIds.length === 0) {
+
+    if (accessibleFamilyIds.length === 0) {
       return jsonResponse({
         sentCount: 0,
         notifiedUserIds: [],
-        message: 'Data keluarga pengguna tidak ditemukan.',
+        message: 'Data grup keluarga pengguna tidak ditemukan.',
       });
     }
 
@@ -254,7 +382,7 @@ Deno.serve(async (req: Request) => {
       .from('family_members')
       .select('id, user_id, name')
       .in('id', recipientMemberIds)
-      .in('family_id', ownedFamilyIds)
+      .in('family_id', accessibleFamilyIds)
       .not('user_id', 'is', null);
 
     const verifiedUserIds = Array.from(
@@ -277,20 +405,12 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const { data: prefRows } = await adminClient
-      .from('user_notification_preferences')
-      .select('user_id, expo_push_token, sos_notifications_consent')
-      .in('user_id', verifiedUserIds)
-      .eq('sos_notifications_consent', true)
-      .not('expo_push_token', 'is', null);
-
-    const validTargets = (prefRows ?? []).filter(
-      (row: { user_id: string; expo_push_token: string | null }) =>
-        typeof row.expo_push_token === 'string' &&
-        row.expo_push_token.startsWith('ExponentPushToken[')
+    const { userIdsWithTokens, tokens } = await collectActiveTokensForUsers(
+      adminClient,
+      verifiedUserIds
     );
 
-    if (validTargets.length === 0) {
+    if (tokens.length === 0) {
       return jsonResponse({
         sentCount: 0,
         notifiedUserIds: [],
@@ -299,12 +419,14 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const messages = validTargets.map(
-      (target: { user_id: string; expo_push_token: string }) => ({
-        to: target.expo_push_token,
+    const dispatch = await sendExpoPushAndCleanTokens(
+      adminClient,
+      tokens,
+      (token) => ({
+        to: token,
         sound: 'default',
         priority: 'high',
-        channelId: 'carefam-reminders',
+        channelId: 'carefam-push-alerts',
         title: 'Peringatan Darurat Keluarga',
         body: `${safeCallerName} mengaktifkan Emergency SOS di CareFam. Buka aplikasi untuk melihat detail dan merespons.`,
         data: {
@@ -316,34 +438,20 @@ Deno.serve(async (req: Request) => {
       })
     );
 
-    const pushResponse = await fetch(EXPO_PUSH_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Accept-encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(messages),
-    });
-
-    const notifiedUserIds = validTargets.map(
-      (t: { user_id: string }) => t.user_id
-    );
-
     await adminClient
       .from('sos_requests')
       .update({
-        notified_family_count: notifiedUserIds.length,
-        notified_user_ids: notifiedUserIds,
+        notified_family_count: userIdsWithTokens.length,
+        notified_user_ids: userIdsWithTokens,
         updated_at: new Date().toISOString(),
       })
       .eq('id', sosRequestId);
 
-    if (!pushResponse.ok) {
+    if (!dispatch.ok) {
       return jsonResponse(
         {
-          sentCount: 0,
-          notifiedUserIds,
+          sentCount: dispatch.sentCount,
+          notifiedUserIds: userIdsWithTokens,
           error: 'Expo Push API mengembalikan respons non-2xx.',
         },
         502
@@ -351,9 +459,9 @@ Deno.serve(async (req: Request) => {
     }
 
     return jsonResponse({
-      sentCount: notifiedUserIds.length,
-      notifiedUserIds,
-      message: `Notifikasi SOS dikirim ke ${notifiedUserIds.length} akun keluarga terverifikasi.`,
+      sentCount: dispatch.sentCount,
+      notifiedUserIds: userIdsWithTokens,
+      message: `Notifikasi SOS dikirim ke ${userIdsWithTokens.length} anggota keluarga (${dispatch.sentCount} perangkat).`,
     });
   } catch (err: unknown) {
     return jsonResponse(

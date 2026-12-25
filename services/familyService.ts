@@ -450,3 +450,176 @@ export async function deleteFamilyMember(id: string): Promise<void> {
   }
 }
 
+// =============================================================================
+// INTEGRASI AKUN & UNDANGAN GRUP KELUARGA (MIGRATION 14)
+// =============================================================================
+
+export interface FamilyInvitationItem {
+  id: string;
+  familyId: string;
+  familyName: string;
+  familyMemberId: string | null;
+  inviterName: string;
+  invitedEmail: string;
+  inviteCode: string;
+  relationship: string;
+  status: 'pending' | 'accepted' | 'declined' | 'cancelled';
+  createdAt: string;
+}
+
+function isInvitationSchemaMissing(
+  error: { code?: string; message?: string } | null
+): boolean {
+  if (!error) return false;
+  const code = error.code ?? '';
+  const msg = (error.message ?? '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42883' ||
+    code === '42P01' ||
+    msg.includes('does not exist') ||
+    msg.includes('schema cache') ||
+    msg.includes('function')
+  );
+}
+
+export async function createFamilyInvitation(params: {
+  invitedEmail: string;
+  familyMemberId?: string | null;
+  relationship?: string;
+}): Promise<FamilyInvitationItem> {
+  const cleanEmail = params.invitedEmail.trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('Masukkan alamat email anggota keluarga yang valid.');
+  }
+
+  const { data, error } = await supabase.rpc('create_family_invitation', {
+    p_invited_email: cleanEmail,
+    p_family_member_id: params.familyMemberId || null,
+    p_relationship: params.relationship?.trim() || 'Keluarga',
+  });
+
+  if (error) {
+    if (isInvitationSchemaMissing(error)) {
+      throw new Error(
+        'Fitur undangan keluarga memerlukan migration supabase/sql/14_family_invitations_and_multi_device_push.sql.'
+      );
+    }
+    throw new Error(error.message || 'Gagal membuat undangan keluarga.');
+  }
+
+  const row = data as Record<string, unknown>;
+  return {
+    id: String(row.id),
+    familyId: String(row.family_id),
+    familyName: 'Keluarga CareFam',
+    familyMemberId: (row.family_member_id as string | null) ?? null,
+    inviterName: 'Anda',
+    invitedEmail: String(row.invited_email),
+    inviteCode: String(row.invite_code),
+    relationship: String(row.relationship || 'Keluarga'),
+    status: (row.status as FamilyInvitationItem['status']) || 'pending',
+    createdAt: String(row.created_at),
+  };
+}
+
+export async function getPendingIncomingFamilyInvitations(): Promise<
+  FamilyInvitationItem[]
+> {
+  try {
+    const { data, error } = await supabase.rpc(
+      'get_my_pending_family_invitations'
+    );
+
+    if (error || !Array.isArray(data)) {
+      return [];
+    }
+
+    return data.map((row: Record<string, unknown>) => ({
+      id: String(row.id),
+      familyId: String(row.family_id),
+      familyName: String(row.family_name || 'Keluarga CareFam'),
+      familyMemberId: (row.family_member_id as string | null) ?? null,
+      inviterName: String(row.inviter_name || 'Kepala Keluarga'),
+      invitedEmail: String(row.invited_email || ''),
+      inviteCode: String(row.invite_code || ''),
+      relationship: String(row.relationship || 'Keluarga'),
+      status: 'pending',
+      createdAt: String(row.created_at || new Date().toISOString()),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function getOutgoingFamilyInvitations(): Promise<
+  FamilyInvitationItem[]
+> {
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return [];
+
+    const { data, error } = await supabase
+      .from('family_invitations')
+      .select('id, family_id, family_member_id, invited_email, invite_code, relationship, status, created_at')
+      .eq('invited_by', user.id)
+      .eq('status', 'pending')
+      .order('created_at', { ascending: false });
+
+    if (error || !data) {
+      return [];
+    }
+
+    return data.map((row: Record<string, unknown>) => ({
+      id: String(row.id),
+      familyId: String(row.family_id),
+      familyName: 'Keluarga Anda',
+      familyMemberId: (row.family_member_id as string | null) ?? null,
+      inviterName: 'Anda',
+      invitedEmail: String(row.invited_email),
+      inviteCode: String(row.invite_code),
+      relationship: String(row.relationship || 'Keluarga'),
+      status: (row.status as FamilyInvitationItem['status']) || 'pending',
+      createdAt: String(row.created_at),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function respondToFamilyInvitation(params: {
+  invitationId?: string;
+  inviteCode?: string;
+  accept: boolean;
+}): Promise<void> {
+  const { error } = await supabase.rpc('respond_to_family_invitation', {
+    p_invitation_id: params.invitationId || null,
+    p_invite_code: params.inviteCode?.trim().toUpperCase() || null,
+    p_accept: params.accept,
+  });
+
+  if (error) {
+    if (isInvitationSchemaMissing(error)) {
+      throw new Error(
+        'Fitur persetujuan undangan keluarga memerlukan migration 14.'
+      );
+    }
+    throw new Error(error.message || 'Gagal memproses undangan keluarga.');
+  }
+}
+
+export async function cancelFamilyInvitation(
+  invitationId: string
+): Promise<void> {
+  const { error } = await supabase
+    .from('family_invitations')
+    .delete()
+    .eq('id', invitationId);
+
+  if (error) {
+    throw new Error(error.message || 'Gagal membatalkan undangan.');
+  }
+}
+

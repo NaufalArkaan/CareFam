@@ -32,6 +32,12 @@ import {
   LinkedFamilyContact,
 } from '../services/profileService';
 import {
+  DEFAULT_SYSTEM_SETTINGS,
+  getSystemSettings,
+  subscribeSystemSettings,
+  SystemSettings,
+} from '../services/systemSettingsService';
+import {
   acknowledgeFamilySOS,
   clearOwnCompletedSOSHistory,
   createUserSOSEvent,
@@ -139,6 +145,9 @@ export default function UserEmergencySOSScreen() {
   const [sosSettings, setSosSettings] = useState<UserSosSettings>(
     DEFAULT_USER_SOS_SETTINGS
   );
+  const [systemSettings, setSystemSettings] = useState<SystemSettings>(
+    DEFAULT_SYSTEM_SETTINGS
+  );
   const [historyRecords, setHistoryRecords] = useState<SOSRequest[]>([]);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -224,18 +233,27 @@ export default function UserEmergencySOSScreen() {
       else setIsLoading(true);
 
       try {
-        const [members, hospitalRes, historyRes, savedSettings, linkedMap] =
-          await Promise.all([
-            getFamilyMembers(),
-            getHospitals({ page: 1, pageSize: 40 }),
-            getUserSOSSimulations(),
-            activeUserId
-              ? loadUserSosSettings(activeUserId)
-              : Promise.resolve({ ...DEFAULT_USER_SOS_SETTINGS }),
-            activeUserId
-              ? getLinkedFamilyMemberContacts()
-              : Promise.resolve({} as Record<string, LinkedFamilyContact>),
-          ]);
+        const [
+          members,
+          hospitalRes,
+          historyRes,
+          savedSettings,
+          linkedMap,
+          sysSettingsRes,
+        ] = await Promise.all([
+          getFamilyMembers(),
+          getHospitals({ page: 1, pageSize: 40 }),
+          getUserSOSSimulations(),
+          activeUserId
+            ? loadUserSosSettings(activeUserId)
+            : Promise.resolve({ ...DEFAULT_USER_SOS_SETTINGS }),
+          activeUserId
+            ? getLinkedFamilyMemberContacts()
+            : Promise.resolve({} as Record<string, LinkedFamilyContact>),
+          getSystemSettings({ forceRefresh: refresh }),
+        ]);
+
+        setSystemSettings(sysSettingsRes.settings);
 
         setFamilyMembers(members);
         setLinkedContacts(linkedMap);
@@ -270,12 +288,20 @@ export default function UserEmergencySOSScreen() {
           resolvedHospitalId = activeHospitals[0]?.id ?? null;
         }
 
+        const validSavedRecipients = savedSettings.recipientMemberIds.filter(
+          (id) => members.some((m) => m.id === id)
+        );
+        const defaultEligibleRecipients = members
+          .filter((m) => statuses[m.id]?.isEligibleForPush)
+          .map((m) => m.id);
+
         setSosSettings({
           ...savedSettings,
           primaryContactMemberId: resolvedPrimaryId,
-          recipientMemberIds: savedSettings.recipientMemberIds.filter((id) =>
-            members.some((m) => m.id === id)
-          ),
+          recipientMemberIds:
+            validSavedRecipients.length > 0
+              ? validSavedRecipients
+              : defaultEligibleRecipients,
           selectedHospitalId: resolvedHospitalId,
         });
       } catch (err: unknown) {
@@ -296,7 +322,11 @@ export default function UserEmergencySOSScreen() {
 
   useEffect(() => {
     void loadAllData();
+    const unsubSettings = subscribeSystemSettings((next) => {
+      setSystemSettings(next);
+    });
     return () => {
+      unsubSettings();
       clearHoldTimer();
       cancelSosVibration();
     };
@@ -436,11 +466,16 @@ export default function UserEmergencySOSScreen() {
   );
 
   // ===== DIALER KONTAK KELUARGA (HANYA NOMOR KELUARGA VALID & NON-TEST MODE) =====
+  const effectiveTestMode =
+    sosSettings.isTestMode || systemSettings.sosGlobalSimulationMode;
+
   const handleCallPrimaryFamily = async () => {
-    if (sosSettings.isTestMode) {
+    if (effectiveTestMode) {
       setFeedback({
         type: 'info',
-        text: 'Mode Pengujian aktif. Nonaktifkan di ikon pengaturan untuk membuka dialer keluarga.',
+        text: systemSettings.sosGlobalSimulationMode
+          ? 'Mode Simulasi Global diaktifkan oleh Admin. Dialer keluarga dinonaktifkan.'
+          : 'Mode Pengujian aktif. Nonaktifkan di ikon pengaturan untuk membuka dialer keluarga.',
       });
       return;
     }
@@ -542,7 +577,7 @@ export default function UserEmergencySOSScreen() {
         longitude: resolvedLng,
         locationAccuracy: resolvedAcc,
         locationUsed: usedGps,
-        isTestMode: sosSettings.isTestMode,
+        isTestMode: effectiveTestMode,
       });
 
       setIsConfirmVisible(false);
@@ -556,7 +591,7 @@ export default function UserEmergencySOSScreen() {
       });
 
       // Hanya tawarkan dialer ke kontak keluarga (TIDAK PERNAH ke rumah sakit & TIDAK saat Mode Pengujian)
-      if (!sosSettings.isTestMode && primaryMember) {
+      if (!effectiveTestMode && primaryMember) {
         const effectivePhone = getMemberEffectiveContact(primaryMember).phone;
         const dialable = sanitizeDialableFamilyPhone(effectivePhone);
         if (dialable && Platform.OS !== 'web') {
@@ -857,16 +892,20 @@ export default function UserEmergencySOSScreen() {
                 <View
                   style={[
                     styles.headerModeChip,
-                    !sosSettings.isTestMode && styles.headerModeChipLive,
+                    !effectiveTestMode && styles.headerModeChipLive,
                   ]}
                 >
                   <Text
                     style={[
                       styles.headerModeChipText,
-                      !sosSettings.isTestMode && styles.headerModeChipTextLive,
+                      !effectiveTestMode && styles.headerModeChipTextLive,
                     ]}
                   >
-                    {sosSettings.isTestMode ? 'Mode Uji' : 'Siaga'}
+                    {systemSettings.sosGlobalSimulationMode
+                      ? 'Simulasi Global'
+                      : effectiveTestMode
+                        ? 'Mode Uji'
+                        : 'Siaga'}
                   </Text>
                 </View>
               </View>

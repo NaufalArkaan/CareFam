@@ -1,476 +1,696 @@
-import { StyleSheet, Platform } from 'react-native';
-import { colors, spacing, radius, typography } from '../constants/theme';
+import { Platform, StyleSheet } from 'react-native';
+
+export const medicalColors = {
+  navy: '#0B2039',
+  secondary: '#3878B8',
+  softBlue: '#DCEAF8',
+  background: '#F5F7FA',
+  surface: '#FFFFFF',
+  muted: '#53687E',
+  mutedLight: '#7C8FA3',
+  borderSubtle: '#E3ECF5',
+  danger: '#DC2626',
+  dangerBg: '#FEF2F2',
+  success: '#15803D',
+  successBg: '#EAF7EE',
+} as const;
 
 export const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.background,
+    backgroundColor: medicalColors.background,
   },
-  scrollContent: {
-    padding: spacing.md,
-    paddingBottom: spacing.xl * 2,
+  headerOuterShadow: {
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0B2039',
+        shadowOffset: { width: 0, height: 6 },
+        shadowOpacity: 0.06,
+        shadowRadius: 14,
+      },
+      android: {
+        elevation: 4,
+      },
+      web: {
+        boxShadow: '0px 6px 18px rgba(11, 32, 57, 0.06)',
+      },
+    }),
   },
-
-  // Navigation Bar (Back button)
-  navigationBar: {
+  headerGradient: {
+    paddingHorizontal: 20,
+    paddingBottom: 18,
+    borderBottomLeftRadius: 28,
+    borderBottomRightRadius: 28,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  abstractOrbTopRight: {
+    position: 'absolute',
+    top: -42,
+    right: -36,
+    width: 156,
+    height: 156,
+    borderRadius: 78,
+    backgroundColor: 'rgba(255, 255, 255, 0.44)',
+  },
+  abstractOrbBottomLeft: {
+    position: 'absolute',
+    bottom: -48,
+    left: -34,
+    width: 120,
+    height: 120,
+    borderRadius: 60,
+    backgroundColor: 'rgba(56, 120, 184, 0.12)',
+  },
+  headerTopRow: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: spacing.md,
+    marginBottom: 14,
+    gap: 10,
   },
-  backButton: {
-    paddingVertical: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  backButtonText: {
-    fontSize: typography.caption,
-    color: colors.primary,
-    fontWeight: '600',
-  },
-
-  // Top Actions Bar (Count & Add Button)
-  topActions: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: spacing.md,
-  },
-  countText: {
-    flex: 1,
-    marginRight: spacing.sm,
-    fontSize: typography.caption,
-    color: colors.muted,
-    fontWeight: '500',
-  },
-  addButton: {
-    backgroundColor: colors.primary,
-    paddingVertical: spacing.sm,
-    paddingHorizontal: spacing.md,
-    borderRadius: radius.md,
+  headerBackBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    minHeight: 40,
     gap: 6,
+    backgroundColor: 'rgba(255, 255, 255, 0.88)',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.96)',
   },
-  addButtonText: {
-    color: colors.surface,
-    fontSize: typography.caption,
-    fontWeight: 'bold',
+  headerBackText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: medicalColors.navy,
   },
-
-  // Search Bar
+  headerAddCircleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: medicalColors.navy,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0B2039',
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.2,
+        shadowRadius: 8,
+      },
+      android: {
+        elevation: 3,
+      },
+    }),
+  },
+  headerTitle: {
+    fontSize: 23,
+    fontWeight: '800',
+    color: medicalColors.navy,
+    letterSpacing: -0.35,
+  },
+  headerSubtitle: {
+    fontSize: 13,
+    color: medicalColors.muted,
+    marginTop: 4,
+    lineHeight: 18,
+  },
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: Platform.OS === 'ios' ? 12 : 8,
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: Platform.OS === 'ios' ? 11 : 7,
+    marginTop: 14,
     borderWidth: 1,
-    borderColor: colors.border,
-    marginBottom: spacing.md,
+    borderColor: 'rgba(211, 228, 245, 0.95)',
+    gap: 8,
   },
   searchInput: {
     flex: 1,
-    fontSize: typography.caption,
-    color: colors.text,
-    marginLeft: spacing.sm,
+    fontSize: 13.5,
+    color: medicalColors.navy,
     paddingVertical: 0,
   },
-
-  // Filter Chips Row
+  filtersSection: {
+    paddingTop: 12,
+    gap: 8,
+  },
   filterScroll: {
-    paddingBottom: spacing.sm,
-    gap: spacing.xs,
+    paddingHorizontal: 16,
+    gap: 8,
   },
   chip: {
-    paddingVertical: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radius.full,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingVertical: 7,
+    paddingHorizontal: 13,
+    borderRadius: 999,
+    backgroundColor: medicalColors.surface,
     borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
-    marginRight: spacing.xs,
+    borderColor: medicalColors.borderSubtle,
   },
   chipSelected: {
-    backgroundColor: colors.primary,
-    borderColor: colors.primary,
+    backgroundColor: medicalColors.navy,
+    borderColor: medicalColors.navy,
   },
   chipText: {
-    fontSize: typography.caption,
-    color: colors.text,
-    fontWeight: '500',
+    fontSize: 12.5,
+    color: medicalColors.muted,
+    fontWeight: '600',
   },
   chipTextSelected: {
-    color: colors.surface,
-    fontWeight: 'bold',
+    color: '#FFFFFF',
+    fontWeight: '700',
   },
-
-  // Card Item
-  card: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    marginBottom: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
+  scrollContent: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 32,
+    maxWidth: 760,
+    width: '100%',
+    alignSelf: 'center',
+    gap: 10,
+  },
+  summaryMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 2,
+  },
+  summaryMetaText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: medicalColors.muted,
+  },
+  compactRecordCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: medicalColors.surface,
+    borderRadius: 18,
+    padding: 13,
     ...Platform.select({
       ios: {
-        shadowColor: '#000000',
-        shadowOffset: { width: 0, height: 2 },
+        shadowColor: '#0B2039',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.04,
+        shadowRadius: 10,
+      },
+      android: {
+        elevation: 2,
+      },
+      web: {
+        boxShadow: '0px 3px 12px rgba(11, 32, 57, 0.05)',
+      },
+    }),
+  },
+  recordIconTile: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  recordCardBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 4,
+  },
+  recordCardTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  recordTypePill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  recordTypePillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  recordDateText: {
+    fontSize: 11.5,
+    color: medicalColors.mutedLight,
+    fontWeight: '600',
+  },
+  recordTitleText: {
+    fontSize: 14.5,
+    fontWeight: '800',
+    color: medicalColors.navy,
+  },
+  recordSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  recordPatientText: {
+    fontSize: 12,
+    color: medicalColors.muted,
+    fontWeight: '500',
+    flex: 1,
+  },
+  attachmentChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#EFF6FF',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  attachmentChipText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: medicalColors.secondary,
+  },
+  stateCard: {
+    backgroundColor: medicalColors.surface,
+    borderRadius: 22,
+    padding: 30,
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 10,
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0B2039',
+        shadowOffset: { width: 0, height: 4 },
         shadowOpacity: 0.05,
-        shadowRadius: 6,
+        shadowRadius: 12,
       },
       android: {
         elevation: 2,
       },
     }),
   },
-  cardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+  stateIconCircle: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    backgroundColor: medicalColors.softBlue,
     alignItems: 'center',
-    marginBottom: spacing.sm,
+    justifyContent: 'center',
   },
-  badge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radius.sm,
-    gap: 4,
+  stateTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: medicalColors.navy,
+    textAlign: 'center',
   },
-  badgeText: {
-    fontSize: typography.caption - 2,
-    fontWeight: 'bold',
+  stateDesc: {
+    fontSize: 13,
+    color: medicalColors.muted,
+    textAlign: 'center',
+    lineHeight: 19,
   },
-  dateText: {
-    fontSize: typography.caption - 1,
-    color: colors.muted,
-  },
-  cardTitle: {
-    fontSize: typography.body,
-    fontWeight: 'bold',
-    color: colors.text,
-    marginBottom: spacing.xs,
-  },
-
-  // Patient badge
-  patientBadge: {
+  primaryBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#F1F5F9',
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-    borderRadius: radius.sm,
-    alignSelf: 'flex-start',
-    maxWidth: '100%',
-    marginBottom: spacing.xs,
-    gap: 4,
-  },
-  patientBadgeText: {
-    fontSize: typography.caption - 1,
-    color: colors.text,
-    fontWeight: '600',
-    flexShrink: 1,
-  },
-
-  // Facility Text
-  facilityText: {
-    fontSize: typography.caption - 1,
-    color: colors.muted,
-    marginBottom: spacing.sm,
-  },
-
-  // Diagnosis Box
-  diagnosisBox: {
-    backgroundColor: '#F0FDF4',
-    borderLeftWidth: 3,
-    borderLeftColor: '#16A34A',
-    padding: spacing.sm,
-    borderRadius: radius.sm,
-    marginBottom: spacing.sm,
-  },
-  diagnosisLabel: {
-    fontSize: typography.caption - 2,
-    fontWeight: 'bold',
-    color: '#15803D',
-    marginBottom: 2,
-  },
-  diagnosisText: {
-    fontSize: typography.caption - 1,
-    color: '#166534',
-    lineHeight: 18,
-  },
-
-  noDiagnosisBox: {
-    backgroundColor: '#F8FAFC',
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-    borderRadius: radius.sm,
-    alignSelf: 'flex-start',
-    marginBottom: spacing.sm,
-  },
-  noDiagnosisText: {
-    fontSize: typography.caption - 2,
-    color: colors.muted,
-    fontStyle: 'italic',
-  },
-
-  // Card Footer
-  cardFooter: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingTop: spacing.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-  },
-  fileIndicator: {
-    flex: 1,
-    minWidth: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
+    justifyContent: 'center',
     gap: 6,
-  },
-  fileIndicatorText: {
-    flex: 1,
-    flexShrink: 1,
-    fontSize: typography.caption - 1,
-    color: colors.muted,
-    fontWeight: '500',
-  },
-  detailButton: {
-    flexShrink: 0,
-    paddingVertical: 6,
-    paddingHorizontal: spacing.sm + 2,
-    borderRadius: radius.sm,
-    backgroundColor: colors.background,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  detailButtonText: {
-    fontSize: typography.caption - 1,
-    color: colors.primary,
-    fontWeight: 'bold',
-  },
-
-  // Empty State
-  emptyContainer: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.xl,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: colors.border,
-    marginVertical: spacing.lg,
-  },
-  emptyIcon: {
-    fontSize: 48,
-    marginBottom: spacing.md,
-  },
-  emptyTitle: {
-    fontSize: typography.title,
-    fontWeight: 'bold',
-    color: colors.text,
-    marginBottom: spacing.xs,
-    textAlign: 'center',
-  },
-  emptyDescription: {
-    fontSize: typography.caption,
-    color: colors.muted,
-    textAlign: 'center',
-    lineHeight: 20,
-    marginBottom: spacing.lg,
-  },
-
-  // Form Styles (Add Screen)
-  formCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    marginBottom: spacing.lg,
-  },
-  inputGroup: {
-    marginBottom: spacing.md,
-  },
-  inputLabelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: spacing.xs,
-  },
-  inputLabel: {
-    fontSize: typography.caption,
-    fontWeight: '600',
-    color: colors.text,
-  },
-  requiredStar: {
-    color: '#DC2626',
-    fontWeight: 'bold',
-    marginLeft: 2,
-  },
-  inputHint: {
-    fontSize: typography.caption - 2,
-    color: colors.muted,
-    marginTop: 2,
-  },
-  textInput: {
-    minHeight: 46,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    fontSize: typography.caption,
-    color: colors.text,
-    backgroundColor: colors.surface,
-  },
-  textAreaInput: {
-    minHeight: 80,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.md,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    fontSize: typography.caption,
-    color: colors.text,
-    backgroundColor: colors.surface,
-    textAlignVertical: 'top',
-  },
-
-  // File Picker Box
-  filePickerBox: {
-    borderWidth: 1.5,
-    borderStyle: 'dashed',
-    borderColor: colors.primary,
-    backgroundColor: '#F8FAFC',
-    borderRadius: radius.md,
-    padding: spacing.md,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  filePickerText: {
-    fontSize: typography.caption,
-    color: colors.primary,
-    fontWeight: 'bold',
+    backgroundColor: medicalColors.navy,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: 12,
     marginTop: 4,
   },
-  filePickerHint: {
-    fontSize: typography.caption - 2,
-    color: colors.muted,
-    marginTop: 2,
+  primaryBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '700',
   },
-  selectedFileCard: {
+
+  // ==========================================
+  // FORM STYLES (TAMBAH & EDIT)
+  // ==========================================
+  formGroupCard: {
+    backgroundColor: medicalColors.surface,
+    borderRadius: 20,
+    padding: 16,
+    gap: 14,
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0B2039',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.04,
+        shadowRadius: 10,
+      },
+      android: {
+        elevation: 2,
+      },
+      web: {
+        boxShadow: '0px 3px 12px rgba(11, 32, 57, 0.05)',
+      },
+    }),
+  },
+  formGroupHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#EFF6FF',
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    marginTop: spacing.xs,
-    borderWidth: 1,
-    borderColor: '#BFDBFE',
     gap: 8,
   },
-  selectedFileName: {
-    flex: 1,
-    fontSize: typography.caption,
-    color: colors.text,
-    fontWeight: '600',
+  formGroupIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    backgroundColor: '#EDF4FC',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-
-  // Form Buttons
-  formButtonRow: {
+  formGroupTitle: {
+    fontSize: 14.5,
+    fontWeight: '800',
+    color: medicalColors.navy,
+  },
+  inputBlock: {
+    gap: 6,
+  },
+  inputLabel: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: medicalColors.navy,
+  },
+  requiredMark: {
+    color: medicalColors.danger,
+  },
+  textInput: {
+    backgroundColor: '#F7FAFE',
+    borderWidth: 1,
+    borderColor: medicalColors.borderSubtle,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    fontSize: 13.5,
+    color: medicalColors.navy,
+  },
+  textArea: {
+    minHeight: 78,
+    textAlignVertical: 'top',
+  },
+  dateSelectorBtn: {
     flexDirection: 'row',
-    marginTop: spacing.md,
-    gap: spacing.sm,
-  },
-  cancelButton: {
-    flex: 1,
-    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#F7FAFE',
     borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.md,
+    borderColor: medicalColors.borderSubtle,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  dateSelectorText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: medicalColors.navy,
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: medicalColors.dangerBg,
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+  },
+  errorBannerText: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: medicalColors.danger,
+    lineHeight: 18,
+  },
+  pickerActionsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  pickerSourceBtn: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.surface,
+    gap: 5,
+    paddingVertical: 12,
+    paddingHorizontal: 8,
+    borderRadius: 14,
+    backgroundColor: '#F2F7FD',
+    borderWidth: 1,
+    borderColor: '#D3E4F5',
   },
-  cancelButtonText: {
-    fontSize: typography.caption,
-    color: colors.muted,
-    fontWeight: '600',
+  pickerSourceLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: medicalColors.navy,
   },
-  submitButton: {
+  attachmentPreviewCard: {
+    backgroundColor: '#F7FAFE',
+    borderRadius: 16,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: medicalColors.borderSubtle,
+    gap: 10,
+  },
+  attachmentPreviewImage: {
+    width: '100%',
+    height: 168,
+    borderRadius: 12,
+    backgroundColor: '#E2E8F0',
+  },
+  attachmentFileRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  attachmentFileName: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: medicalColors.navy,
+  },
+  attachmentFileMeta: {
+    fontSize: 11.5,
+    color: medicalColors.muted,
+    marginTop: 2,
+  },
+  attachmentActionRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  smallSecondaryBtn: {
     flex: 1,
-    minHeight: 48,
-    backgroundColor: colors.primary,
-    borderRadius: radius.md,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  submitButtonText: {
-    fontSize: typography.caption,
-    color: colors.surface,
-    fontWeight: 'bold',
-  },
-
-  // Error Box
-  errorBox: {
-    backgroundColor: '#FEF2F2',
-    borderColor: '#FCA5A5',
+    gap: 5,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
     borderWidth: 1,
-    padding: spacing.sm,
-    borderRadius: radius.md,
-    marginBottom: spacing.md,
+    borderColor: medicalColors.borderSubtle,
   },
-  errorText: {
-    color: '#991B1B',
-    fontSize: typography.caption,
-    fontWeight: '600',
+  smallSecondaryBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: medicalColors.navy,
+  },
+  formFooterRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  cancelBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 14,
+    borderRadius: 14,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: medicalColors.borderSubtle,
+  },
+  cancelBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: medicalColors.muted,
+  },
+  submitBtn: {
+    flex: 2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 14,
+    borderRadius: 14,
+    backgroundColor: medicalColors.navy,
+  },
+  submitBtnText: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#FFFFFF',
   },
 
-  // Detail View Section
-  detailSection: {
-    marginBottom: spacing.md,
+  // ==========================================
+  // DETAIL SCREEN STYLES
+  // ==========================================
+  detailSectionCard: {
+    backgroundColor: medicalColors.surface,
+    borderRadius: 18,
+    padding: 16,
+    gap: 10,
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0B2039',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.04,
+        shadowRadius: 10,
+      },
+      android: {
+        elevation: 2,
+      },
+      web: {
+        boxShadow: '0px 3px 12px rgba(11, 32, 57, 0.05)',
+      },
+    }),
   },
-  detailSectionHeader: {
-    fontSize: typography.caption - 1,
-    fontWeight: 'bold',
-    color: colors.muted,
+  detailSectionLabel: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: medicalColors.muted,
     textTransform: 'uppercase',
-    letterSpacing: 0.5,
-    marginBottom: spacing.xs,
-  },
-  detailInfoCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    padding: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
+    letterSpacing: 0.6,
   },
   detailRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 12,
     paddingVertical: 6,
     borderBottomWidth: 1,
     borderBottomColor: '#F1F5F9',
   },
   detailRowLabel: {
-    fontSize: typography.caption,
-    color: colors.muted,
+    fontSize: 12.5,
+    color: medicalColors.muted,
+    fontWeight: '500',
   },
   detailRowValue: {
-    fontSize: typography.caption,
-    color: colors.text,
-    fontWeight: '600',
-    maxWidth: '65%',
+    fontSize: 13,
+    fontWeight: '700',
+    color: medicalColors.navy,
     textAlign: 'right',
+    flexShrink: 1,
+  },
+  detailNoteText: {
+    fontSize: 13.5,
+    color: '#2C3E55',
+    lineHeight: 21,
+  },
+  detailActionRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  editActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 13,
+    borderRadius: 14,
+    backgroundColor: medicalColors.softBlue,
+  },
+  editActionBtnText: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: medicalColors.navy,
+  },
+  deleteActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 13,
+    borderRadius: 14,
+    backgroundColor: medicalColors.dangerBg,
+  },
+  deleteActionBtnText: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: medicalColors.danger,
+  },
+  privacyBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#EDF4FC',
+    borderRadius: 14,
+    padding: 13,
+  },
+  privacyText: {
+    flex: 1,
+    fontSize: 11.5,
+    color: medicalColors.navy,
+    lineHeight: 17,
+  },
+
+  // ==========================================
+  // MODAL DATE PICKER
+  // ==========================================
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(11, 32, 57, 0.46)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  calendarModalCard: {
+    width: '100%',
+    maxWidth: 380,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 22,
+    padding: 18,
+    gap: 12,
+  },
+  calendarHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  calendarMonthTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: medicalColors.navy,
+  },
+  calendarGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+  },
+  calendarCell: {
+    width: '14.285%',
+    aspectRatio: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 10,
+  },
+  calendarCellSelected: {
+    backgroundColor: medicalColors.navy,
+  },
+  calendarCellDisabled: {
+    opacity: 0.3,
+  },
+  calendarCellText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: medicalColors.navy,
+  },
+  calendarCellTextSelected: {
+    color: '#FFFFFF',
+    fontWeight: '800',
   },
 });

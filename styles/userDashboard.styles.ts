@@ -39,4 +39,25 @@ export const styles = StyleSheet.create({
     flexWrap: 'wrap',
     justifyContent: 'space-between',
   },
+  maintenanceBanner: {
+    marginHorizontal: spacing.md,
+    marginBottom: spacing.md,
+    backgroundColor: '#FFFBEB',
+    borderColor: '#FDE68A',
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 3,
+  },
+  maintenanceTitle: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#92400E',
+  },
+  maintenanceText: {
+    fontSize: 12,
+    color: '#78350F',
+    lineHeight: 17,
+  },
 });

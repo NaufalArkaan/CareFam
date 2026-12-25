@@ -287,6 +287,10 @@ function RootNavigation() {
           options={{ title: "Hospital Finder" }}
         />
         <Stack.Screen
+          name="hospitals/[id]"
+          options={{ title: "Detail Fasilitas Kesehatan" }}
+        />
+        <Stack.Screen
           name="emergency-sos"
           options={{ title: "Emergency SOS (Simulasi)" }}
         />
@@ -314,6 +318,24 @@ function RootNavigation() {
           options={{ title: "Detail Anggota" }}
         />
 
+        {/* Fitur Rekam Medis */}
+        <Stack.Screen
+          name="medical-records/index"
+          options={{ title: "Rekam Medis" }}
+        />
+        <Stack.Screen
+          name="medical-records/add"
+          options={{ title: "Tambah Rekam Medis" }}
+        />
+        <Stack.Screen
+          name="medical-records/edit"
+          options={{ title: "Edit Rekam Medis" }}
+        />
+        <Stack.Screen
+          name="medical-records/[id]"
+          options={{ title: "Detail Rekam Medis" }}
+        />
+
         {/* Rute Admin (Modul 1 & User Management) */}
         <Stack.Screen name="admin/login" options={{ title: "Masuk Admin" }} />
         <Stack.Screen
@@ -323,6 +345,10 @@ function RootNavigation() {
         <Stack.Screen
           name="admin/users"
           options={{ title: "User Management" }}
+        />
+        <Stack.Screen
+          name="admin/settings"
+          options={{ title: "System Settings" }}
         />
       </Stack>
 

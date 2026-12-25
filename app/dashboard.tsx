@@ -1,6 +1,6 @@
 import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshControl, ScrollView, View } from 'react-native';
+import { RefreshControl, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { FamilyServicesGrid } from '../components/dashboard/FamilyServicesGrid';
 import { HealthEducationCarousel } from '../components/dashboard/HealthEducationCarousel';
@@ -22,6 +22,12 @@ import {
   subscribeHealthReminders,
 } from '../services/healthReminderService';
 import { subscribeUserProfile } from '../services/profileService';
+import {
+  DEFAULT_SYSTEM_SETTINGS,
+  getSystemSettings,
+  subscribeSystemSettings,
+  SystemSettings,
+} from '../services/systemSettingsService';
 import { styles } from '../styles/userDashboard.styles';
 import { HealthEducationArticle } from '../types/admin';
 
@@ -55,6 +61,9 @@ export default function UserDashboardScreen() {
   const [isRemindersLoading, setIsRemindersLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [headerRefreshTrigger, setHeaderRefreshTrigger] = useState(0);
+  const [systemSettings, setSystemSettings] = useState<SystemSettings>(
+    DEFAULT_SYSTEM_SETTINGS
+  );
 
   const loadTodayReminders = useCallback(async () => {
     if (!user?.id) {
@@ -107,11 +116,13 @@ export default function UserDashboardScreen() {
         setHeaderRefreshTrigger((prev) => prev + 1);
       }
       try {
-        await Promise.all([
+        const [, , , settingsRes] = await Promise.all([
           loadProfileHeaderData(),
           loadArticles(),
           loadTodayReminders(),
+          getSystemSettings({ forceRefresh: refresh }),
         ]);
+        setSystemSettings(settingsRes.settings);
       } finally {
         if (refresh) setIsRefreshing(false);
       }
@@ -139,9 +150,13 @@ export default function UserDashboardScreen() {
     const unsubProfile = subscribeUserProfile(() => {
       void loadProfileHeaderData();
     });
+    const unsubSettings = subscribeSystemSettings((next) => {
+      setSystemSettings(next);
+    });
     return () => {
       unsubReminders();
       unsubProfile();
+      unsubSettings();
     };
   }, [loadTodayReminders, loadProfileHeaderData]);
 
@@ -188,6 +203,15 @@ export default function UserDashboardScreen() {
           />
         }
       >
+        {systemSettings.maintenanceMode ? (
+          <View style={styles.maintenanceBanner}>
+            <Text style={styles.maintenanceTitle}>Info Pemeliharaan Sistem</Text>
+            <Text style={styles.maintenanceText}>
+              {systemSettings.maintenanceMessage}
+            </Text>
+          </View>
+        ) : null}
+
         {/* Berita & Edukasi Kesehatan (Horizontal Carousel tepat di bawah Header) */}
         <HealthEducationCarousel
           articles={recentArticles}

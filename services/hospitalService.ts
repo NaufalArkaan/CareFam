@@ -4,8 +4,107 @@ import {
   Hospital,
   HospitalQueryOptions,
   HospitalQueryResult,
+  HospitalWithDistance,
   UpdateHospitalParams,
 } from '../types/admin';
+
+function isMissingColumnError(
+  error: { code?: string; message?: string } | null
+): boolean {
+  if (!error) return false;
+  const code = error.code ?? '';
+  const msg = (error.message ?? '').toLowerCase();
+  return code === '42703' || code === 'PGRST204' || msg.includes('column');
+}
+
+function toFiniteCoord(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function normalizeHospitalRow(row: Hospital): Hospital {
+  return {
+    ...row,
+    latitude: toFiniteCoord(row.latitude),
+    longitude: toFiniteCoord(row.longitude),
+  };
+}
+
+/**
+ * Menghitung jarak garis lurus (Great-Circle / Haversine) dalam kilometer.
+ * Hanya mengembalikan angka jika kedua koordinat valid; tidak pernah membuat jarak dummy.
+ */
+export function calculateStraightLineDistanceKm(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const earthRadiusKm = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return earthRadiusKm * c;
+}
+
+export function formatStraightLineDistance(distanceKm: number): string {
+  if (distanceKm < 1) {
+    return `${Math.max(10, Math.round(distanceKm * 1000))} m`;
+  }
+  return `${distanceKm.toFixed(1)} km`;
+}
+
+export function sortHospitalsByDistance(
+  hospitals: readonly Hospital[],
+  userCoords?: { latitude: number; longitude: number } | null
+): HospitalWithDistance[] {
+  const enriched: HospitalWithDistance[] = hospitals.map((h) => {
+    if (
+      userCoords &&
+      Number.isFinite(userCoords.latitude) &&
+      Number.isFinite(userCoords.longitude) &&
+      typeof h.latitude === 'number' &&
+      Number.isFinite(h.latitude) &&
+      typeof h.longitude === 'number' &&
+      Number.isFinite(h.longitude)
+    ) {
+      return {
+        ...h,
+        straightLineDistanceKm: calculateStraightLineDistanceKm(
+          userCoords.latitude,
+          userCoords.longitude,
+          h.latitude,
+          h.longitude
+        ),
+      };
+    }
+
+    return {
+      ...h,
+      straightLineDistanceKm: null,
+    };
+  });
+
+  return enriched.sort((a, b) => {
+    if (a.straightLineDistanceKm !== null && b.straightLineDistanceKm !== null) {
+      return a.straightLineDistanceKm - b.straightLineDistanceKm;
+    }
+    if (a.straightLineDistanceKm !== null) return -1;
+    if (b.straightLineDistanceKm !== null) return 1;
+    return a.name.localeCompare(b.name, 'id');
+  });
+}
 
 // Data fasilitas kesehatan awal untuk fallback jika tabel di Supabase belum dibuat
 export const INITIAL_HOSPITALS: Hospital[] = [
@@ -127,7 +226,7 @@ export async function getHospitals(
     const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 
     return {
-      hospitals: (data as Hospital[]) || [],
+      hospitals: ((data as Hospital[]) || []).map(normalizeHospitalRow),
       totalCount,
       page,
       pageSize,
@@ -159,7 +258,7 @@ export async function getHospitalById(id: string): Promise<Hospital | null> {
       throw error;
     }
 
-    return (data as Hospital) || null;
+    return data ? normalizeHospitalRow(data as Hospital) : null;
   } catch {
     const found = localHospitalsStore.find((h) => h.id === id);
     return found || null;
@@ -181,7 +280,12 @@ export async function createHospital(
     throw new Error('Alamat fasilitas kesehatan tidak boleh kosong.');
   }
 
-  const payload = {
+  const hasLat =
+    typeof params.latitude === 'number' && Number.isFinite(params.latitude);
+  const hasLon =
+    typeof params.longitude === 'number' && Number.isFinite(params.longitude);
+
+  const basePayload = {
     name: params.name.trim(),
     facility_type: params.facility_type,
     address: params.address.trim(),
@@ -190,12 +294,28 @@ export async function createHospital(
     is_active: params.is_active ?? true,
   };
 
+  const payload = {
+    ...basePayload,
+    latitude: hasLat && hasLon ? params.latitude : null,
+    longitude: hasLat && hasLon ? params.longitude : null,
+  };
+
   try {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('hospitals')
       .insert([payload])
       .select('*')
       .single();
+
+    if (error && isMissingColumnError(error)) {
+      const retry = await supabase
+        .from('hospitals')
+        .insert([basePayload])
+        .select('*')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       if (error.code === 'PGRST205' || error.message.includes('does not exist')) {
@@ -265,14 +385,32 @@ export async function updateHospital(
   if (params.is_active !== undefined) {
     updatePayload.is_active = params.is_active;
   }
+  if (params.latitude !== undefined) {
+    updatePayload.latitude = params.latitude;
+  }
+  if (params.longitude !== undefined) {
+    updatePayload.longitude = params.longitude;
+  }
 
   try {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('hospitals')
       .update(updatePayload)
       .eq('id', id)
       .select('*')
       .single();
+
+    if (error && isMissingColumnError(error)) {
+      const { latitude: _lat, longitude: _lon, ...withoutCoords } = updatePayload;
+      const retry = await supabase
+        .from('hospitals')
+        .update(withoutCoords)
+        .eq('id', id)
+        .select('*')
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       if (error.code === 'PGRST205' || error.message.includes('does not exist')) {
@@ -432,7 +570,7 @@ export async function getUserActiveHospitals(
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 
   return {
-    hospitals: (data as Hospital[]) || [],
+    hospitals: ((data as Hospital[]) || []).map(normalizeHospitalRow),
     totalCount,
     page,
     pageSize,
@@ -442,26 +580,31 @@ export async function getUserActiveHospitals(
 }
 
 /**
- * Membangun URL Petunjuk Arah (Google Maps Directions) hanya jika alamat tujuan valid.
- * Jika koordinat perangkat User tersedia dan valid, digunakan sebagai titik awal (origin).
- * Mengembalikan null apabila alamat fasilitas tidak tersedia.
+ * Membangun URL Petunjuk Arah (Google Maps Directions) untuk menghitung jarak/rute perjalanan nyata.
+ * Memprioritaskan koordinat tujuan bila tersedia pada database; fallback ke alamat lengkap.
  */
 export function buildHospitalDirectionsUrl(
-  hospital: Pick<Hospital, 'name' | 'address' | 'city'>,
+  hospital: Pick<Hospital, 'name' | 'address' | 'city' | 'latitude' | 'longitude'>,
   originCoords?: { latitude: number; longitude: number } | null
 ): string | null {
   const cleanAddress = hospital.address?.trim() || '';
-  if (!cleanAddress) {
+  const hasDestCoords =
+    typeof hospital.latitude === 'number' &&
+    Number.isFinite(hospital.latitude) &&
+    typeof hospital.longitude === 'number' &&
+    Number.isFinite(hospital.longitude);
+
+  if (!hasDestCoords && !cleanAddress) {
     return null;
   }
 
-  const destinationParts = [
-    hospital.name.trim(),
-    cleanAddress,
-    hospital.city?.trim() || '',
-  ].filter((part) => part.length > 0);
-
-  const destinationQuery = encodeURIComponent(destinationParts.join(', '));
+  const destinationQuery = hasDestCoords
+    ? `${hospital.latitude},${hospital.longitude}`
+    : encodeURIComponent(
+        [hospital.name.trim(), cleanAddress, hospital.city?.trim() || '']
+          .filter((part) => part.length > 0)
+          .join(', ')
+      );
 
   if (
     originCoords &&

@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { getSystemSettings } from './systemSettingsService';
 import {
   ArticleStatus,
   CreateArticleParams,
@@ -462,5 +463,71 @@ export async function getRecentPublishedArticles(
     pageSize: limit,
   });
   return result.articles;
+}
+
+export interface EducationPushBroadcastResult {
+  attempted: boolean;
+  sentCount: number;
+  message: string;
+}
+
+/**
+ * Memicu notifikasi push saat Admin menerbitkan artikel edukasi baru.
+ * Mematuhi pengaturan global `system_settings` dan berjalan aman bila Edge Function belum di-deploy.
+ */
+export async function sendEducationArticlePushNotification(
+  article: HealthEducationArticle
+): Promise<EducationPushBroadcastResult> {
+  if (article.status !== 'published') {
+    return {
+      attempted: false,
+      sentCount: 0,
+      message: 'Artikel berstatus draf sehingga notifikasi tidak dikirim.',
+    };
+  }
+
+  try {
+    const { settings } = await getSystemSettings();
+    if (!settings.systemNotificationsEnabled || !settings.educationPushEnabled) {
+      return {
+        attempted: false,
+        sentCount: 0,
+        message: 'Notifikasi artikel baru sedang dinonaktifkan di System Settings.',
+      };
+    }
+
+    const { data, error } = await supabase.functions.invoke('send-education-push', {
+      body: {
+        articleId: article.id,
+        title: article.title,
+        category: article.category,
+      },
+    });
+
+    if (error) {
+      return {
+        attempted: true,
+        sentCount: 0,
+        message:
+          'Artikel tersimpan, namun siaran push memerlukan deployment Edge Function send-education-push.',
+      };
+    }
+
+    const payload = data as { sentCount?: number; message?: string } | null;
+    return {
+      attempted: true,
+      sentCount: typeof payload?.sentCount === 'number' ? payload.sentCount : 0,
+      message:
+        payload?.message ||
+        'Permintaan notifikasi artikel baru telah diproses.',
+    };
+  } catch {
+    return {
+      attempted: true,
+      sentCount: 0,
+      message:
+        'Artikel tersimpan, namun layanan push edukasi belum dapat dijangkau.',
+    };
+  }
 }
 

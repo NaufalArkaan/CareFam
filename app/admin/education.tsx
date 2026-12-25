@@ -21,6 +21,7 @@ import {
   createArticle,
   updateArticle,
   deleteArticle,
+  sendEducationArticlePushNotification,
 } from '../../services/educationService';
 import {
   ArticleStatus,
@@ -199,7 +200,7 @@ export default function AdminEducationScreen() {
     try {
       if (editingArticle) {
         // Operasi UPDATE
-        await updateArticle(editingArticle.id, {
+        const updated = await updateArticle(editingArticle.id, {
           title: formTitle.trim(),
           category: formCategory,
           summary: formSummary.trim(),
@@ -209,16 +210,22 @@ export default function AdminEducationScreen() {
           status: formStatus,
         });
 
+        let pushNote = '';
+        if (editingArticle.status !== 'published' && updated.status === 'published') {
+          const pushRes = await sendEducationArticlePushNotification(updated);
+          pushNote = `\n\n${pushRes.message}`;
+        }
+
         if (Platform.OS === 'web') {
           if (typeof window !== 'undefined') {
-            window.alert('Artikel edukasi berhasil diperbarui!');
+            window.alert(`Artikel edukasi berhasil diperbarui!${pushNote}`);
           }
         } else {
-          Alert.alert('Sukses', 'Artikel edukasi berhasil diperbarui!');
+          Alert.alert('Sukses', `Artikel edukasi berhasil diperbarui!${pushNote}`);
         }
       } else {
         // Operasi CREATE
-        await createArticle({
+        const created = await createArticle({
           title: formTitle.trim(),
           category: formCategory,
           summary: formSummary.trim(),
@@ -228,12 +235,18 @@ export default function AdminEducationScreen() {
           status: formStatus,
         });
 
+        let pushNote = '';
+        if (created.status === 'published') {
+          const pushRes = await sendEducationArticlePushNotification(created);
+          pushNote = `\n\n${pushRes.message}`;
+        }
+
         if (Platform.OS === 'web') {
           if (typeof window !== 'undefined') {
-            window.alert('Artikel edukasi baru berhasil diterbitkan!');
+            window.alert(`Artikel edukasi baru berhasil diterbitkan!${pushNote}`);
           }
         } else {
-          Alert.alert('Sukses', 'Artikel edukasi baru berhasil diterbitkan!');
+          Alert.alert('Sukses', `Artikel edukasi baru berhasil diterbitkan!${pushNote}`);
         }
       }
 

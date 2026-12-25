@@ -1,47 +1,102 @@
-import React, { useState, useEffect } from 'react';
+import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useEffect, useState } from 'react';
 import {
-  View,
-  Text,
-  ScrollView,
-  Pressable,
   ActivityIndicator,
   Image,
-  Share,
   Platform,
+  Pressable,
+  ScrollView,
+  Share,
+  Text,
+  View,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
-import { Header } from '../../components/common/Header';
-import { colors } from '../../constants/theme';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { getUserArticleDetail } from '../../services/educationService';
+import {
+  educationColors,
+  userEducationStyles as styles,
+} from '../../styles/userEducation.styles';
 import { HealthEducationArticle } from '../../types/admin';
-import { userEducationStyles as styles } from '../../styles/userEducation.styles';
+import { triggerLightImpact } from '../../utils/haptics';
 
-const getCategoryBadgeStyle = (category: string) => {
+function getCategoryVisual(category: string): {
+  bg: string;
+  text: string;
+  icon: keyof typeof Ionicons.glyphMap;
+  gradient: readonly [string, string];
+} {
   switch (category) {
     case 'Nutrisi':
-      return { bg: '#F0FDF4', border: '#BBF7D0', text: '#16A34A' };
+      return {
+        bg: '#EAF7EE',
+        text: '#15803D',
+        icon: 'nutrition-outline',
+        gradient: ['#D1FAE5', '#ECFDF5'],
+      };
     case 'Kesehatan Anak':
-      return { bg: '#EFF6FF', border: '#BFDBFE', text: '#2563EB' };
+      return {
+        bg: '#E8F2FD',
+        text: '#2563EB',
+        icon: 'happy-outline',
+        gradient: ['#DBEAFE', '#EFF6FF'],
+      };
     case 'Lansia':
-      return { bg: '#FAF5FF', border: '#E9D5FF', text: '#9333EA' };
+      return {
+        bg: '#F3EEFD',
+        text: '#7C3AED',
+        icon: 'heart-outline',
+        gradient: ['#EDE9FE', '#F5F3FF'],
+      };
     case 'Penyakit Kronis':
-      return { bg: '#FFF7ED', border: '#FED7AA', text: '#EA580C' };
+      return {
+        bg: '#FFF2E8',
+        text: '#C2410C',
+        icon: 'pulse-outline',
+        gradient: ['#FFEDD5', '#FFF7ED'],
+      };
     case 'Gaya Hidup':
-      return { bg: '#ECFEFF', border: '#A5F3FC', text: '#0891B2' };
+      return {
+        bg: '#E6F8FB',
+        text: '#0E7490',
+        icon: 'fitness-outline',
+        gradient: ['#CFFAFE', '#ECFEFF'],
+      };
     default:
-      return { bg: '#F1F5F9', border: '#CBD5E1', text: '#475569' };
+      return {
+        bg: '#EDF2F7',
+        text: '#334155',
+        icon: 'book-outline',
+        gradient: ['#DCEAF8', '#F2F7FD'],
+      };
   }
-};
+}
+
+function formatFullDate(dateStr?: string | null): string {
+  if (!dateStr) return '';
+  try {
+    return new Date(dateStr).toLocaleDateString('id-ID', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    });
+  } catch {
+    return dateStr;
+  }
+}
 
 export default function UserEducationDetailScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const params = useLocalSearchParams<{ id?: string }>();
   const articleId = params.id ? String(params.id).trim() : '';
 
   const [article, setArticle] = useState<HealthEducationArticle | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [imageFailed, setImageFailed] = useState(false);
 
   useEffect(() => {
     let isMounted = true;
@@ -57,26 +112,33 @@ export default function UserEducationDetailScreen() {
 
       setIsLoading(true);
       setErrorMessage(null);
+      setImageFailed(false);
 
       try {
         const data = await getUserArticleDetail(articleId);
         if (isMounted) {
           if (!data) {
-            setErrorMessage('Artikel ini tidak tersedia, berstatus draf, atau telah ditarik dari publikasi.');
+            setErrorMessage(
+              'Artikel ini belum dipublikasikan atau telah ditarik dari publikasi.'
+            );
           } else {
             setArticle(data);
           }
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (isMounted) {
-          setErrorMessage(err?.message || 'Terjadi kesalahan saat memuat artikel edukasi.');
+          setErrorMessage(
+            err instanceof Error
+              ? err.message
+              : 'Terjadi kesalahan saat memuat artikel edukasi.'
+          );
         }
       } finally {
         if (isMounted) setIsLoading(false);
       }
     }
 
-    loadDetail();
+    void loadDetail();
 
     return () => {
       isMounted = false;
@@ -84,6 +146,7 @@ export default function UserEducationDetailScreen() {
   }, [articleId]);
 
   const handleBack = () => {
+    void triggerLightImpact();
     if (router.canGoBack()) {
       router.back();
     } else {
@@ -93,91 +156,111 @@ export default function UserEducationDetailScreen() {
 
   const handleShare = async () => {
     if (!article) return;
+    void triggerLightImpact();
     try {
       if (Platform.OS === 'web') {
         if (typeof navigator !== 'undefined' && navigator.clipboard) {
           await navigator.clipboard.writeText(
-            `${article.title} - Baca selengkapnya di CareFam Health Education`
+            `${article.title} - CareFam Edukasi Kesehatan`
           );
-          window.alert('Tautan artikel berhasil disalin ke clipboard!');
+          window.alert('Ringkasan tautan artikel disalin ke clipboard.');
         } else {
           window.alert(`Bagikan: ${article.title}`);
         }
       } else {
         await Share.share({
           title: article.title,
-          message: `${article.title}\n\n${article.summary}\n\nBaca artikel kesehatan terpercaya ini di aplikasi CareFam.`,
+          message: `${article.title}\n\n${article.summary}\n\nBaca artikel kesehatan keluarga di aplikasi CareFam.`,
         });
       }
     } catch {
-      // Abaikan cancel
+      // Abaikan pembatalan share
     }
   };
 
-  const formatDate = (dateStr?: string | null) => {
-    if (!dateStr) return '';
-    try {
-      const d = new Date(dateStr);
-      return d.toLocaleDateString('id-ID', {
-        weekday: 'long',
-        day: 'numeric',
-        month: 'long',
-        year: 'numeric',
-      });
-    } catch {
-      return dateStr;
-    }
-  };
+  const topBar = (
+    <View
+      style={[
+        styles.detailTopBar,
+        { paddingTop: Math.max(insets.top + 8, 14) },
+      ]}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Kembali"
+        style={({ pressed }) => [
+          styles.detailIconBtn,
+          pressed && { opacity: 0.78 },
+        ]}
+        onPress={handleBack}
+      >
+        <Ionicons name="arrow-back" size={16} color={educationColors.navy} />
+        <Text style={styles.detailIconBtnText}>Artikel</Text>
+      </Pressable>
 
-  // State Memuat Data
+      {article ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Bagikan artikel"
+          style={({ pressed }) => [
+            styles.detailIconBtn,
+            pressed && { opacity: 0.78 },
+          ]}
+          onPress={() => {
+            void handleShare();
+          }}
+        >
+          <Ionicons
+            name="share-outline"
+            size={16}
+            color={educationColors.secondary}
+          />
+          <Text
+            style={[
+              styles.detailIconBtnText,
+              { color: educationColors.secondary },
+            ]}
+          >
+            Bagikan
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+
   if (isLoading) {
     return (
       <View style={styles.detailContainer}>
-        <Header
-          title="Membaca Artikel"
-          subtitle="Memuat konten edukasi..."
-          backgroundColor={colors.primary}
-        />
-        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 }}>
-          <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={{ marginTop: 12, color: '#64748B', fontSize: 13 }}>
-            Memuat naskah artikel kesehatan dari CareFam...
+        {topBar}
+        <View style={styles.stateContainer}>
+          <ActivityIndicator size="large" color={educationColors.secondary} />
+          <Text style={styles.stateSubtitle}>
+            Memuat naskah artikel kesehatan...
           </Text>
         </View>
       </View>
     );
   }
 
-  // State Artikel Tidak Ditemukan / Draft
   if (errorMessage || !article) {
     return (
       <View style={styles.detailContainer}>
-        <Header
-          title="Edukasi Kesehatan"
-          subtitle="Informasi artikel tidak ditemukan"
-          backgroundColor={colors.primary}
-        />
-        <View style={styles.navigationBar}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Kembali ke Daftar Edukasi"
-            style={styles.backButton}
-            onPress={handleBack}
-          >
-            <Ionicons name="arrow-back" size={18} color={colors.primary} />
-            <Text style={styles.backButtonText}>Kembali ke Daftar Edukasi</Text>
-          </Pressable>
-        </View>
-
+        {topBar}
         <View style={styles.stateContainer}>
-          <Text style={styles.stateIcon}>📄</Text>
+          <View style={styles.stateIconCircle}>
+            <Ionicons
+              name="document-text-outline"
+              size={26}
+              color={educationColors.secondary}
+            />
+          </View>
           <Text style={styles.stateTitle}>Artikel Tidak Tersedia</Text>
           <Text style={styles.stateSubtitle}>
-            {errorMessage || 'Artikel yang Anda tuju belum dipublikasikan atau sedang ditinjau oleh tim medis.'}
+            {errorMessage || 'Artikel tidak ditemukan atau berstatus draf.'}
           </Text>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Kembali ke Daftar Edukasi"
+            accessibilityLabel="Kembali ke daftar edukasi"
             style={styles.retryButton}
             onPress={() => router.replace('/education')}
           >
@@ -188,110 +271,92 @@ export default function UserEducationDetailScreen() {
     );
   }
 
-  const badgeStyle = getCategoryBadgeStyle(article.category);
+  const visual = getCategoryVisual(article.category);
   const paragraphs = article.content
     .split(/\n+/)
     .map((p) => p.trim())
     .filter((p) => p.length > 0);
+  const hasImage = Boolean(article.image_url && !imageFailed);
 
   return (
     <View style={styles.detailContainer}>
-      {/* CareFam Header */}
-      <Header
-        title="Baca Artikel"
-        subtitle={article.category}
-        backgroundColor={colors.primary}
-      />
+      {topBar}
 
-      {/* Navigasi Bar Atas */}
-      <View style={styles.navigationBar}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Kembali ke Daftar Edukasi"
-          style={styles.backButton}
-          onPress={handleBack}
-        >
-          <Ionicons name="arrow-back" size={18} color={colors.primary} />
-          <Text style={styles.backButtonText}>Daftar Artikel</Text>
-        </Pressable>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Bagikan artikel ini"
-          style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingVertical: 6 }}
-          onPress={handleShare}
-        >
-          <Ionicons name="share-social-outline" size={18} color={colors.primary} />
-          <Text style={{ fontSize: 13, fontWeight: '700', color: colors.primary }}>Bagikan</Text>
-        </Pressable>
-      </View>
-
-      <ScrollView contentContainerStyle={styles.detailScroll} showsVerticalScrollIndicator={false}>
-        {/* Gambar Banner Artikel (Jika Ada) */}
-        {article.image_url ? (
+      <ScrollView
+        contentContainerStyle={[
+          styles.detailScroll,
+          { paddingBottom: Math.max(insets.bottom + 28, 40) },
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        {hasImage && article.image_url ? (
           <Image
             source={{ uri: article.image_url }}
-            style={styles.detailImage}
+            style={styles.detailHeroImage}
             resizeMode="cover"
+            onError={() => setImageFailed(true)}
           />
-        ) : null}
-
-        <View style={styles.detailHeaderContent}>
-          {/* Bar Kategori & Tanggal Rilis */}
-          <View style={styles.detailCategoryRow}>
+        ) : (
+          <LinearGradient
+            colors={visual.gradient}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={styles.detailHeroFallback}
+          >
             <View
               style={[
-                styles.categoryBadge,
-                {
-                  backgroundColor: badgeStyle.bg,
-                  borderColor: badgeStyle.border,
-                },
+                styles.categoryPill,
+                { backgroundColor: '#FFFFFF', alignSelf: 'flex-start' },
               ]}
             >
-              <Text
-                style={[
-                  styles.categoryBadgeText,
-                  { color: badgeStyle.text },
-                ]}
-              >
+              <Ionicons name={visual.icon} size={14} color={visual.text} />
+              <Text style={[styles.categoryPillText, { color: visual.text }]}>
                 {article.category}
               </Text>
             </View>
+          </LinearGradient>
+        )}
 
+        <View style={styles.detailHeaderContent}>
+          <View style={styles.metaRow}>
+            <View style={[styles.categoryPill, { backgroundColor: visual.bg }]}>
+              <Ionicons name={visual.icon} size={12} color={visual.text} />
+              <Text style={[styles.categoryPillText, { color: visual.text }]}>
+                {article.category}
+              </Text>
+            </View>
             <Text style={styles.dateText}>
-              {formatDate(article.published_at || article.created_at)}
+              {formatFullDate(article.published_at || article.created_at)}
             </Text>
           </View>
 
-          {/* Judul Utama Artikel */}
           <Text style={styles.detailTitle}>{article.title}</Text>
 
-          {/* Profil Penulis & Verifikasi Medis */}
           <View style={styles.authorCard}>
             <View style={styles.authorAvatarBox}>
-              <Ionicons name="person" size={20} color={colors.primary} />
+              <Ionicons name="medkit" size={18} color={educationColors.navy} />
             </View>
             <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
+              >
                 <Text style={styles.authorNameDetail}>
                   {article.author_name || 'Tim Medis CareFam'}
                 </Text>
                 <Ionicons name="checkmark-circle" size={14} color="#16A34A" />
               </View>
               <Text style={styles.authorRoleDetail}>
-                Peninjau Medis Terverifikasi • CareFam Health Editorial
+                CareFam Health Editorial • Terkurasi
               </Text>
             </View>
           </View>
 
-          {/* Ringkasan Eksekutif (Lead Summary) */}
           <View style={styles.summaryHighlightBox}>
-            <Text style={styles.summaryHighlightTitle}>POKOK INFORMASI</Text>
+            <Text style={styles.summaryHighlightTitle}>Ringkasan Utama</Text>
             <Text style={styles.summaryHighlightText}>{article.summary}</Text>
           </View>
         </View>
 
-        {/* Isi Lengkap Naskah Artikel */}
         <View style={styles.contentBody}>
           {paragraphs.map((paragraph, index) => (
             <Text key={index} style={styles.contentParagraph}>
@@ -300,26 +365,29 @@ export default function UserEducationDetailScreen() {
           ))}
         </View>
 
-        {/* Kotak Penafian / Disclaimer Medis Resmi CareFam */}
+        {/* Disclaimer Kesehatan ditempatkan di Detail Artikel (bukan Dashboard Utama) */}
         <View style={styles.disclaimerBox}>
           <View style={styles.disclaimerHeader}>
-            <Ionicons name="shield-checkmark" size={18} color="#92400E" />
-            <Text style={styles.disclaimerTitle}>Catatan Medis & Etika CareFam</Text>
+            <Ionicons name="shield-checkmark" size={17} color="#92400E" />
+            <Text style={styles.disclaimerTitle}>Catatan Medis CareFam</Text>
           </View>
           <Text style={styles.disclaimerText}>
-            CareFam adalah pendamping informasi dan bukan pengganti saran tenaga kesehatan. Informasi kesehatan ini diterbitkan sebagai panduan edukatif keluarga dan tidak menggantikan pemeriksaan langsung, diagnosis, serta resep terapi dari dokter spesialis. Hubungi faskes atau layanan darurat apabila terdapat perburukan gejala klinis.
+            Informasi ini disajikan sebagai edukasi kesehatan keluarga dan bukan pengganti pemeriksaan langsung, diagnosis, maupun terapi dari dokter atau tenaga kesehatan berizin.
           </Text>
         </View>
 
-        {/* Tombol Kembali ke Daftar di Bagian Bawah */}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Selesai membaca dan kembali ke daftar edukasi"
+          accessibilityLabel="Kembali ke daftar edukasi"
           style={styles.backToTopButton}
           onPress={() => router.replace('/education')}
         >
-          <Ionicons name="arrow-back" size={16} color="#475569" />
-          <Text style={styles.backToTopText}>Kembali ke Daftar Edukasi</Text>
+          <Ionicons
+            name="arrow-back"
+            size={16}
+            color={educationColors.navy}
+          />
+          <Text style={styles.backToTopText}>Kembali ke Daftar Artikel</Text>
         </Pressable>
       </ScrollView>
     </View>

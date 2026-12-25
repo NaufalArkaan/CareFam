@@ -2,6 +2,7 @@
 
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
+import { getSystemSettings } from './systemSettingsService';
 import {
   DEFAULT_DAY_BEFORE_HOUR,
   DEFAULT_DAY_BEFORE_MINUTE,
@@ -856,6 +857,15 @@ export async function syncSmartDailyRemindersAsync(params: {
   await cancelNotificationSafeAsync(dailyCheckId);
   await cancelNotificationSafeAsync(eveningId);
   await cancelNotificationSafeAsync(weeklyId);
+
+  try {
+    const { settings } = await getSystemSettings();
+    if (!settings.smartReminderEnabled) {
+      return { granted: true };
+    }
+  } catch {
+    // Lanjutkan dengan default aktif bila settings tidak tersedia
+  }
 
   const anyEnabled =
     preferences.morningCheckinEnabled ||

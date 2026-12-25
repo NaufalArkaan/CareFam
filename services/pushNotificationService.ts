@@ -7,6 +7,7 @@ import * as Device from 'expo-device';
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 import appConfigJson from '../app.json';
+import { supabase } from '../lib/supabase';
 
 import {
   AllowedNotificationRoute,
@@ -865,6 +866,7 @@ async function executePushRegistrationAsync(
     cachedRegistration !== null &&
     cachedRegistration.projectId === projectId
   ) {
+    void syncDevicePushTokenToSupabase(cachedRegistration.token);
     return {
       status: 'registered',
       token: cachedRegistration.token,
@@ -909,6 +911,7 @@ async function executePushRegistrationAsync(
 
     const registeredAt = new Date().toISOString();
     cachedRegistration = { token: rawToken, projectId, registeredAt };
+    await syncDevicePushTokenToSupabase(rawToken);
 
     return {
       status: 'registered',
@@ -1079,6 +1082,61 @@ export async function sendTestNotificationAsync(): Promise<TestNotificationResul
       channel,
       message: formatConcisePushError(error),
     };
+  }
+}
+
+export async function syncDevicePushTokenToSupabase(
+  rawToken: string
+): Promise<boolean> {
+  const trimmed = rawToken.trim();
+  if (!trimmed.startsWith('ExponentPushToken[')) {
+    return false;
+  }
+
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
+
+    const platform = getNormalizedPlatform();
+    const deviceName = resolveReadableDeviceName(platform).slice(0, 120);
+    const deviceId =
+      `${platform}-${Device.modelName || 'device'}`
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '-')
+        .slice(0, 100) || platform;
+    const nowIso = new Date().toISOString();
+
+    const { error: multiErr } = await supabase.from('user_push_tokens').upsert(
+      {
+        user_id: user.id,
+        expo_push_token: trimmed,
+        device_id: deviceId,
+        device_name: deviceName,
+        platform,
+        is_active: true,
+        last_registered_at: nowIso,
+        last_error: null,
+        updated_at: nowIso,
+      },
+      { onConflict: 'user_id,expo_push_token' }
+    );
+
+    const { error: prefErr } = await supabase
+      .from('user_notification_preferences')
+      .upsert(
+        {
+          user_id: user.id,
+          expo_push_token: trimmed,
+          updated_at: nowIso,
+        },
+        { onConflict: 'user_id' }
+      );
+
+    return !multiErr || !prefErr;
+  } catch {
+    return false;
   }
 }
 

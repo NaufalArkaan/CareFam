@@ -66,6 +66,8 @@ export default function AdminHospitalsScreen() {
   const [formAddress, setFormAddress] = useState('');
   const [formCity, setFormCity] = useState('Jakarta');
   const [formPhone, setFormPhone] = useState('');
+  const [formLatitude, setFormLatitude] = useState('');
+  const [formLongitude, setFormLongitude] = useState('');
   const [formIsActive, setFormIsActive] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -133,6 +135,8 @@ export default function AdminHospitalsScreen() {
     setFormAddress('');
     setFormCity('Jakarta');
     setFormPhone('');
+    setFormLatitude('');
+    setFormLongitude('');
     setFormIsActive(true);
     setFormError(null);
     setIsFormModalVisible(true);
@@ -146,6 +150,12 @@ export default function AdminHospitalsScreen() {
     setFormAddress(hospital.address);
     setFormCity(hospital.city || 'Jakarta');
     setFormPhone(hospital.phone || '');
+    setFormLatitude(
+      typeof hospital.latitude === 'number' ? String(hospital.latitude) : ''
+    );
+    setFormLongitude(
+      typeof hospital.longitude === 'number' ? String(hospital.longitude) : ''
+    );
     setFormIsActive(hospital.is_active);
     setFormError(null);
     setIsFormModalVisible(true);
@@ -168,6 +178,31 @@ export default function AdminHospitalsScreen() {
       return;
     }
 
+    const latTrim = formLatitude.trim();
+    const lonTrim = formLongitude.trim();
+    if ((latTrim && !lonTrim) || (!latTrim && lonTrim)) {
+      setFormError('Latitude dan Longitude harus diisi berpasangan atau dikosongkan keduanya.');
+      return;
+    }
+
+    let parsedLat: number | null = null;
+    let parsedLon: number | null = null;
+    if (latTrim && lonTrim) {
+      parsedLat = Number(latTrim);
+      parsedLon = Number(lonTrim);
+      if (
+        !Number.isFinite(parsedLat) ||
+        parsedLat < -90 ||
+        parsedLat > 90 ||
+        !Number.isFinite(parsedLon) ||
+        parsedLon < -180 ||
+        parsedLon > 180
+      ) {
+        setFormError('Format koordinat tidak valid (Latitude -90..90, Longitude -180..180).');
+        return;
+      }
+    }
+
     setFormError(null);
     setIsSubmitting(true);
 
@@ -180,6 +215,8 @@ export default function AdminHospitalsScreen() {
           address: formAddress.trim(),
           city: formCity.trim() || null,
           phone: formPhone.trim() || null,
+          latitude: parsedLat,
+          longitude: parsedLon,
           is_active: formIsActive,
         });
 
@@ -198,6 +235,8 @@ export default function AdminHospitalsScreen() {
           address: formAddress.trim(),
           city: formCity.trim() || 'Jakarta',
           phone: formPhone.trim() || null,
+          latitude: parsedLat,
+          longitude: parsedLon,
           is_active: formIsActive,
         });
 
@@ -752,6 +791,32 @@ export default function AdminHospitalsScreen() {
                   onChangeText={setFormPhone}
                   keyboardType="phone-pad"
                 />
+              </View>
+
+              {/* Input Koordinat GPS (Opsional untuk Perhitungan Jarak) */}
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <View style={[styles.formGroup, { flex: 1 }]}>
+                  <Text style={styles.formLabel}>Latitude</Text>
+                  <TextInput
+                    style={styles.formInput}
+                    placeholder="-6.2088"
+                    placeholderTextColor={adminColors.textMuted}
+                    value={formLatitude}
+                    onChangeText={setFormLatitude}
+                    keyboardType="numbers-and-punctuation"
+                  />
+                </View>
+                <View style={[styles.formGroup, { flex: 1 }]}>
+                  <Text style={styles.formLabel}>Longitude</Text>
+                  <TextInput
+                    style={styles.formInput}
+                    placeholder="106.8456"
+                    placeholderTextColor={adminColors.textMuted}
+                    value={formLongitude}
+                    onChangeText={setFormLongitude}
+                    keyboardType="numbers-and-punctuation"
+                  />
+                </View>
               </View>
 
               {/* Switch Status Aktif */}

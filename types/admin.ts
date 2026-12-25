@@ -58,9 +58,15 @@ export interface Hospital {
   address: string;
   city: string | null;
   phone: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   is_active: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface HospitalWithDistance extends Hospital {
+  straightLineDistanceKm: number | null;
 }
 
 export interface CreateHospitalParams {
@@ -69,6 +75,8 @@ export interface CreateHospitalParams {
   address: string;
   city?: string | null;
   phone?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   is_active?: boolean;
 }
 
@@ -78,6 +86,8 @@ export interface UpdateHospitalParams {
   address?: string;
   city?: string | null;
   phone?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   is_active?: boolean;
 }
 
@@ -180,9 +190,20 @@ export interface AdminMedicalRecord {
   record_date: string;
   diagnosis_notes: string | null;
   attachment_url: string | null;
+  attachment_mime_type?: string | null;
+  attachment_size_bytes?: number | null;
   file_name?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface SelectedMedicalAttachment {
+  name: string;
+  size: number;
+  type: string;
+  uri: string;
+  file?: File | Blob;
+  source: 'camera' | 'gallery' | 'document';
 }
 
 export interface MedicalRecordQueryOptions {
@@ -218,13 +239,20 @@ export interface CreateMedicalRecordParams {
   diagnosis_notes?: string | null;
   recommendations?: string | null;
   attachment_url?: string | null;
-  file?: {
-    name: string;
-    size?: number;
-    type?: string;
-    file?: File | Blob;
-    uri?: string;
-  };
+  file?: SelectedMedicalAttachment;
+}
+
+export interface UpdateMedicalRecordParams {
+  family_member_id: string;
+  title: string;
+  record_type: RecordType;
+  doctor_or_facility?: string | null;
+  record_date: string;
+  user_complaints?: string | null;
+  diagnosis_notes?: string | null;
+  recommendations?: string | null;
+  file?: SelectedMedicalAttachment | null;
+  removeExistingAttachment?: boolean;
 }
 
 // ===== Report Management =====

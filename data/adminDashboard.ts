@@ -20,5 +20,5 @@ export const ADMIN_MENUS: FeatureItem[] = [
   { id: 7, title: 'Medical Records', description: 'Pantau rekam medis dan hasil diagnosis pengguna', icon: 'document-text-outline', route: '/admin/medical-records', status: 'active' },
   { id: 4, title: 'Report Management', description: 'Tangani laporan data, penyalahgunaan, dan keluhan', icon: 'shield-checkmark-outline', route: '/admin/reports', status: 'active' },
   { id: 5, title: 'SOS Monitoring', description: 'Pantau status teknis pengiriman SOS', icon: 'radio-outline', route: '/admin/sos', status: 'active' },
-  { id: 6, title: 'System Settings', description: 'Atur konfigurasi aplikasi dan hak akses admin', icon: 'settings-outline', route: '/admin/settings', status: 'soon' },
+  { id: 6, title: 'System Settings', description: 'Atur konfigurasi aplikasi dan hak akses admin', icon: 'settings-outline', route: '/admin/settings', status: 'active' },
 ];

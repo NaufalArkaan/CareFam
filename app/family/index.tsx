@@ -20,9 +20,15 @@ import { getFloatingNavBottomPadding } from '../../components/navigation/Floatin
 import { useAuth } from '../../context/AuthContext';
 import { deleteStoredFamilyMember } from '../../data/familyMembers';
 import {
+  cancelFamilyInvitation,
+  createFamilyInvitation,
   deleteFamilyMember,
+  FamilyInvitationItem,
   getFamilyMembers,
+  getOutgoingFamilyInvitations,
+  getPendingIncomingFamilyInvitations,
   loadMonitoredFamilyMemberId,
+  respondToFamilyInvitation,
   saveMonitoredFamilyMemberId,
   subscribeMonitoredFamilyMember,
 } from '../../services/familyService';
@@ -62,6 +68,28 @@ export default function FamilyManagementScreen() {
   // Anggota yang sedang dibuka Action Bottom Sheet-nya
   const [actionMember, setActionMember] = useState<FamilyMember | null>(null);
 
+  // Integrasi Grup Keluarga (Undangan & Persetujuan Bergabung)
+  const [incomingInvites, setIncomingInvites] = useState<
+    FamilyInvitationItem[]
+  >([]);
+  const [outgoingInvites, setOutgoingInvites] = useState<
+    FamilyInvitationItem[]
+  >([]);
+  const [isGroupModalOpen, setIsGroupModalOpen] = useState<boolean>(false);
+  const [groupTab, setGroupTab] = useState<'invite' | 'join'>('invite');
+  const [inviteEmail, setInviteEmail] = useState<string>('');
+  const [inviteRelationship, setInviteRelationship] =
+    useState<string>('Keluarga');
+  const [linkTargetMemberId, setLinkTargetMemberId] = useState<string | null>(
+    null
+  );
+  const [joinCodeInput, setJoinCodeInput] = useState<string>('');
+  const [groupFeedback, setGroupFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [isGroupBusy, setIsGroupBusy] = useState<boolean>(false);
+
   const loadMembersFromDb = useCallback(
     async (refresh = false) => {
       if (refresh) setIsRefreshing(true);
@@ -69,14 +97,19 @@ export default function FamilyManagementScreen() {
       setLoadError(null);
 
       try {
-        const [dbMembers, savedMonitoredId] = await Promise.all([
-          getFamilyMembers(),
-          activeUserId
-            ? loadMonitoredFamilyMemberId(activeUserId)
-            : Promise.resolve(null),
-        ]);
+        const [dbMembers, savedMonitoredId, incoming, outgoing] =
+          await Promise.all([
+            getFamilyMembers(),
+            activeUserId
+              ? loadMonitoredFamilyMemberId(activeUserId)
+              : Promise.resolve(null),
+            getPendingIncomingFamilyInvitations(),
+            getOutgoingFamilyInvitations(),
+          ]);
 
         setMembers(dbMembers);
+        setIncomingInvites(incoming);
+        setOutgoingInvites(outgoing);
 
         if (dbMembers.length === 0) {
           setMonitoredMemberId(null);
@@ -177,6 +210,108 @@ export default function FamilyManagementScreen() {
     router.push(`/family/edit?id=${member.id}`);
   };
 
+  const handleOpenInviteForMember = (member: FamilyMember | null) => {
+    setActionMember(null);
+    setGroupFeedback(null);
+    setGroupTab('invite');
+    setLinkTargetMemberId(member ? member.id : null);
+    setInviteRelationship(member ? member.relationship : 'Keluarga');
+    setInviteEmail('');
+    setIsGroupModalOpen(true);
+  };
+
+  const handleSendInvite = async () => {
+    if (isGroupBusy) return;
+    setGroupFeedback(null);
+    setIsGroupBusy(true);
+    try {
+      const created = await createFamilyInvitation({
+        invitedEmail: inviteEmail,
+        familyMemberId: linkTargetMemberId,
+        relationship: inviteRelationship,
+      });
+      void triggerSuccessHaptic();
+      setInviteEmail('');
+      setLinkTargetMemberId(null);
+      setGroupFeedback({
+        type: 'success',
+        text: `Undangan terkirim ke ${created.invitedEmail} • Kode: ${created.inviteCode}`,
+      });
+      await loadMembersFromDb(true);
+    } catch (err: unknown) {
+      void triggerErrorHaptic();
+      setGroupFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengirim undangan keluarga.',
+      });
+    } finally {
+      setIsGroupBusy(false);
+    }
+  };
+
+  const handleJoinByCode = async () => {
+    if (isGroupBusy) return;
+    if (!joinCodeInput.trim()) {
+      setGroupFeedback({
+        type: 'error',
+        text: 'Masukkan kode undangan keluarga (contoh: CF-XXXXXX).',
+      });
+      return;
+    }
+    setGroupFeedback(null);
+    setIsGroupBusy(true);
+    try {
+      await respondToFamilyInvitation({
+        inviteCode: joinCodeInput.trim(),
+        accept: true,
+      });
+      void triggerSuccessHaptic();
+      setJoinCodeInput('');
+      setGroupFeedback({
+        type: 'success',
+        text: 'Berhasil bergabung ke grup keluarga.',
+      });
+      await loadMembersFromDb(true);
+    } catch (err: unknown) {
+      void triggerErrorHaptic();
+      setGroupFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Kode undangan tidak valid atau sudah kedaluwarsa.',
+      });
+    } finally {
+      setIsGroupBusy(false);
+    }
+  };
+
+  const handleRespondIncoming = async (
+    invite: FamilyInvitationItem,
+    accept: boolean
+  ) => {
+    if (isGroupBusy) return;
+    setIsGroupBusy(true);
+    try {
+      await respondToFamilyInvitation({ invitationId: invite.id, accept });
+      void triggerSuccessHaptic();
+      await loadMembersFromDb(true);
+    } catch (err: unknown) {
+      void triggerErrorHaptic();
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal merespons undangan keluarga.';
+      if (Platform.OS === 'web') window.alert(msg);
+      else Alert.alert('Gagal', msg);
+    } finally {
+      setIsGroupBusy(false);
+    }
+  };
+
   const handleDeleteMember = (member: FamilyMember) => {
     setActionMember(null);
 
@@ -267,17 +402,36 @@ export default function FamilyManagementScreen() {
               </Text>
             </View>
 
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Tambah anggota keluarga"
-              onPress={handleAddMember}
-              style={({ pressed }) => [
-                styles.addCircleBtn,
-                pressed && { opacity: 0.85 },
-              ]}
-            >
-              <Ionicons name="add" size={22} color="#FFFFFF" />
-            </Pressable>
+            <View style={styles.headerActionsRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Undang atau gabung grup keluarga"
+                onPress={() => handleOpenInviteForMember(null)}
+                style={({ pressed }) => [
+                  styles.invitePillBtn,
+                  pressed && { opacity: 0.85 },
+                ]}
+              >
+                <Ionicons
+                  name="link-outline"
+                  size={15}
+                  color={familyColors.primary}
+                />
+                <Text style={styles.invitePillText}>Grup</Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Tambah anggota keluarga"
+                onPress={handleAddMember}
+                style={({ pressed }) => [
+                  styles.addCircleBtn,
+                  pressed && { opacity: 0.85 },
+                ]}
+              >
+                <Ionicons name="add" size={22} color="#FFFFFF" />
+              </Pressable>
+            </View>
           </View>
 
           {/* Compact Card Profil Dipantau dengan Toggle Interaktif / Empty State */}
@@ -360,6 +514,56 @@ export default function FamilyManagementScreen() {
           />
         }
       >
+        {/* Undangan Grup Keluarga Masuk (Persetujuan Bergabung) */}
+        {incomingInvites.length > 0 ? (
+          <View style={{ gap: 10 }}>
+            {incomingInvites.map((invite) => (
+              <View key={invite.id} style={styles.invitationCard}>
+                <View style={styles.invitationBadgeRow}>
+                  <Text style={styles.invitationTitle}>
+                    Undangan Grup: {invite.familyName}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: '700',
+                      color: familyColors.secondary,
+                    }}
+                  >
+                    {invite.inviteCode}
+                  </Text>
+                </View>
+                <Text style={styles.invitationSub}>
+                  {invite.inviterName} mengundang Anda bergabung sebagai{' '}
+                  {invite.relationship}.
+                </Text>
+                <View style={styles.invitationActionsRow}>
+                  <Pressable
+                    style={styles.declineInviteBtn}
+                    disabled={isGroupBusy}
+                    onPress={() => {
+                      void handleRespondIncoming(invite, false);
+                    }}
+                  >
+                    <Text style={styles.declineInviteBtnText}>Tolak</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.acceptInviteBtn}
+                    disabled={isGroupBusy}
+                    onPress={() => {
+                      void handleRespondIncoming(invite, true);
+                    }}
+                  >
+                    <Text style={styles.acceptInviteBtnText}>
+                      Terima & Gabung
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
+          </View>
+        ) : null}
+
         {/* Search Bar Anggota Keluarga */}
         {members.length > 0 ? (
           <View style={styles.searchBar}>
@@ -498,6 +702,18 @@ export default function FamilyManagementScreen() {
                         <Text style={styles.memberNameText} numberOfLines={1}>
                           {member.name}
                         </Text>
+                        {member.userId ? (
+                          <View style={styles.linkedAccountBadge}>
+                            <Ionicons
+                              name="checkmark-circle"
+                              size={11}
+                              color="#15803D"
+                            />
+                            <Text style={styles.linkedAccountBadgeText}>
+                              Akun Terhubung
+                            </Text>
+                          </View>
+                        ) : null}
                         <View
                           style={
                             isMonitored
@@ -667,6 +883,31 @@ export default function FamilyManagementScreen() {
                   </View>
                 </Pressable>
 
+                {/* 2b. Undang Akun CareFam jika belum terhubung */}
+                {!actionMember.userId ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => handleOpenInviteForMember(actionMember)}
+                    style={styles.sheetActionRow}
+                  >
+                    <View style={styles.sheetActionIconWrap}>
+                      <Ionicons
+                        name="person-add-outline"
+                        size={18}
+                        color={familyColors.secondary}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.sheetActionTitle}>
+                        Hubungkan ke Akun CareFam
+                      </Text>
+                      <Text style={styles.sheetActionSub}>
+                        Kirim undangan email agar menerima notifikasi SOS
+                      </Text>
+                    </View>
+                  </Pressable>
+                ) : null}
+
                 {/* 3. Hapus Anggota */}
                 <Pressable
                   accessibilityRole="button"
@@ -702,6 +943,281 @@ export default function FamilyManagementScreen() {
               </View>
             </Pressable>
           ) : null}
+        </Pressable>
+      </Modal>
+      {/* Modal Integrasi Akun & Undangan Grup Keluarga */}
+      <Modal
+        visible={isGroupModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setIsGroupModalOpen(false)}
+      >
+        <Pressable
+          style={styles.modalBackdrop}
+          onPress={() => setIsGroupModalOpen(false)}
+        >
+          <Pressable
+            style={[
+              styles.sheetContainer,
+              { paddingBottom: Math.max(insets.bottom + 18, 24) },
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.sheetHandle} />
+
+            <View style={styles.sheetMemberHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.memberNameText}>Integrasi Grup Keluarga</Text>
+                <Text style={styles.memberRelationText}>
+                  Undang anggota atau gabung menggunakan kode undangan
+                </Text>
+              </View>
+              <Pressable hitSlop={8} onPress={() => setIsGroupModalOpen(false)}>
+                <Ionicons name="close" size={22} color={familyColors.primary} />
+              </Pressable>
+            </View>
+
+            <View style={styles.tabSwitchRow}>
+              <Pressable
+                style={[
+                  styles.tabSwitchBtn,
+                  groupTab === 'invite' && styles.tabSwitchBtnActive,
+                ]}
+                onPress={() => {
+                  setGroupTab('invite');
+                  setGroupFeedback(null);
+                }}
+              >
+                <Text
+                  style={[
+                    styles.tabSwitchText,
+                    groupTab === 'invite' && styles.tabSwitchTextActive,
+                  ]}
+                >
+                  Undang Anggota
+                </Text>
+              </Pressable>
+
+              <Pressable
+                style={[
+                  styles.tabSwitchBtn,
+                  groupTab === 'join' && styles.tabSwitchBtnActive,
+                ]}
+                onPress={() => {
+                  setGroupTab('join');
+                  setGroupFeedback(null);
+                }}
+              >
+                <Text
+                  style={[
+                    styles.tabSwitchText,
+                    groupTab === 'join' && styles.tabSwitchTextActive,
+                  ]}
+                >
+                  Gabung Kode
+                </Text>
+              </Pressable>
+            </View>
+
+            {groupFeedback ? (
+              <View
+                style={{
+                  backgroundColor:
+                    groupFeedback.type === 'success' ? '#EAF7EE' : '#FEF2F2',
+                  borderRadius: 12,
+                  padding: 11,
+                  marginBottom: 12,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: '600',
+                    color:
+                      groupFeedback.type === 'success' ? '#15803D' : '#DC2626',
+                  }}
+                >
+                  {groupFeedback.text}
+                </Text>
+              </View>
+            ) : null}
+
+            {groupTab === 'invite' ? (
+              <View style={{ gap: 12 }}>
+                <TextInput
+                  style={{
+                    backgroundColor: '#F7FAFE',
+                    borderRadius: 12,
+                    paddingHorizontal: 14,
+                    paddingVertical: 11,
+                    borderWidth: 1,
+                    borderColor: '#D3E4F5',
+                    fontSize: 13.5,
+                    color: familyColors.primary,
+                  }}
+                  placeholder="Email akun CareFam anggota keluarga"
+                  placeholderTextColor="#8A9BB0"
+                  value={inviteEmail}
+                  onChangeText={setInviteEmail}
+                  autoCapitalize="none"
+                  keyboardType="email-address"
+                />
+
+                {members.some((m) => !m.userId) ? (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={{ gap: 6 }}
+                  >
+                    <Pressable
+                      style={[
+                        styles.chip,
+                        linkTargetMemberId === null && styles.chipSelected,
+                      ]}
+                      onPress={() => setLinkTargetMemberId(null)}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          linkTargetMemberId === null &&
+                            styles.chipTextSelected,
+                        ]}
+                      >
+                        Anggota Baru
+                      </Text>
+                    </Pressable>
+                    {members
+                      .filter((m) => !m.userId)
+                      .map((m) => (
+                        <Pressable
+                          key={m.id}
+                          style={[
+                            styles.chip,
+                            linkTargetMemberId === m.id && styles.chipSelected,
+                          ]}
+                          onPress={() => {
+                            setLinkTargetMemberId(m.id);
+                            setInviteRelationship(m.relationship);
+                          }}
+                        >
+                          <Text
+                            style={[
+                              styles.chipText,
+                              linkTargetMemberId === m.id &&
+                                styles.chipTextSelected,
+                            ]}
+                          >
+                            Tautkan: {m.name}
+                          </Text>
+                        </Pressable>
+                      ))}
+                  </ScrollView>
+                ) : null}
+
+                <Pressable
+                  style={styles.acceptInviteBtn}
+                  disabled={isGroupBusy}
+                  onPress={() => {
+                    void handleSendInvite();
+                  }}
+                >
+                  <Text style={styles.acceptInviteBtnText}>
+                    {isGroupBusy ? 'Mengirim...' : 'Kirim Undangan'}
+                  </Text>
+                </Pressable>
+
+                {outgoingInvites.length > 0 ? (
+                  <View style={{ gap: 6, marginTop: 4 }}>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '700',
+                        color: familyColors.muted,
+                      }}
+                    >
+                      Undangan Menunggu ({outgoingInvites.length})
+                    </Text>
+                    {outgoingInvites.slice(0, 3).map((inv) => (
+                      <View
+                        key={inv.id}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          backgroundColor: '#F7FAFE',
+                          borderRadius: 10,
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            color: familyColors.primary,
+                            fontWeight: '600',
+                            flex: 1,
+                          }}
+                          numberOfLines={1}
+                        >
+                          {inv.invitedEmail} • {inv.inviteCode}
+                        </Text>
+                        <Pressable
+                          onPress={() => {
+                            void cancelFamilyInvitation(inv.id).then(() =>
+                              loadMembersFromDb(true)
+                            );
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: '700',
+                              color: familyColors.danger,
+                            }}
+                          >
+                            Batal
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : (
+              <View style={{ gap: 12 }}>
+                <TextInput
+                  style={{
+                    backgroundColor: '#F7FAFE',
+                    borderRadius: 12,
+                    paddingHorizontal: 14,
+                    paddingVertical: 11,
+                    borderWidth: 1,
+                    borderColor: '#D3E4F5',
+                    fontSize: 14,
+                    fontWeight: '700',
+                    color: familyColors.primary,
+                    letterSpacing: 1,
+                  }}
+                  placeholder="Masukkan kode (misal: CF-A1B2C3)"
+                  placeholderTextColor="#8A9BB0"
+                  value={joinCodeInput}
+                  onChangeText={setJoinCodeInput}
+                  autoCapitalize="characters"
+                />
+                <Pressable
+                  style={styles.acceptInviteBtn}
+                  disabled={isGroupBusy}
+                  onPress={() => {
+                    void handleJoinByCode();
+                  }}
+                >
+                  <Text style={styles.acceptInviteBtnText}>
+                    {isGroupBusy ? 'Memproses...' : 'Gabung ke Keluarga'}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </Pressable>
         </Pressable>
       </Modal>
     </View>

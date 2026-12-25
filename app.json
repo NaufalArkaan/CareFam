@@ -60,6 +60,13 @@
           "enableRemoteNotifications": true,
           "enableBackgroundRemoteNotifications": true
         }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Izinkan CareFam mengakses galeri untuk melampirkan foto dokumen medis.",
+          "cameraPermission": "Izinkan CareFam menggunakan kamera untuk memotret hasil pemeriksaan atau resep medis."
+        }
       ]
     ],
     "experiments": {
