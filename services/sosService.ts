@@ -1,17 +1,22 @@
+import * as Notifications from 'expo-notifications';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import { supabase } from '../lib/supabase';
 import type { FamilyMember } from '../types';
 import {
+  CheckSOSReceiptsResult,
   CreateSOSEventParams,
   CreateSOSEventResult,
   CreateSOSSimulationParams,
   CreateSOSSimulationResult,
   EndSOSEventResult,
+  FamilyPushReadinessStatus,
   FamilySosRecipientStatus,
   ParsedSOSSimulationMeta,
   SOSChannel,
   SOSFamilyResponse,
+  SOSMode,
+  SOSNotificationLogEntry,
   SOSQueryOptions,
   SOSQueryResult,
   SOSRequest,
@@ -36,8 +41,35 @@ export const DEFAULT_USER_SOS_SETTINGS: UserSosSettings = {
   recipientMemberIds: [],
   selectedHospitalId: null,
   sosNotificationsConsent: false,
+  sosMode: 'family_test',
   isTestMode: true,
 };
+
+export function getSosModeLabel(mode: SOSMode): string {
+  switch (mode) {
+    case 'simulation':
+      return 'Simulasi SOS';
+    case 'family_test':
+      return 'Uji Notifikasi Keluarga';
+    case 'active':
+      return 'SOS Aktif';
+  }
+}
+
+export function getFamilyReadinessLabel(
+  status: FamilyPushReadinessStatus
+): string {
+  switch (status) {
+    case 'ready':
+      return 'Notifikasi siap';
+    case 'device_unregistered':
+      return 'Perangkat belum terdaftar';
+    case 'permission_missing':
+      return 'Izin notifikasi belum diberikan';
+    case 'no_account':
+      return 'Profil tanpa akun';
+  }
+}
 
 // Penyimpanan sementara di memori sesi HANYA jika tabel public.sos_requests belum dimigrasi.
 let sessionSimulationStore: SOSRequest[] = [];
@@ -177,9 +209,19 @@ export async function loadUserSosSettings(
   if (rawCache) {
     try {
       const parsed = JSON.parse(rawCache) as Partial<UserSosSettings>;
+      const resolvedMode: SOSMode =
+        parsed.sosMode === 'simulation' ||
+        parsed.sosMode === 'family_test' ||
+        parsed.sosMode === 'active'
+          ? parsed.sosMode
+          : parsed.isTestMode === false
+            ? 'active'
+            : 'family_test';
       cached = {
         ...DEFAULT_USER_SOS_SETTINGS,
         ...parsed,
+        sosMode: resolvedMode,
+        isTestMode: resolvedMode !== 'active',
         recipientMemberIds: Array.isArray(parsed.recipientMemberIds)
           ? parsed.recipientMemberIds.filter(
               (id): id is string => typeof id === 'string'
@@ -192,30 +234,58 @@ export async function loadUserSosSettings(
   }
 
   try {
-    const { data, error } = await supabase
+    let queryRes = await supabase
       .from('user_notification_preferences')
       .select(
-        'sos_primary_contact_member_id, sos_recipient_member_ids, sos_selected_hospital_id, sos_notifications_consent, sos_test_mode'
+        'sos_primary_contact_member_id, sos_recipient_member_ids, sos_selected_hospital_id, sos_notifications_consent, sos_test_mode, sos_mode'
       )
       .eq('user_id', userId)
       .maybeSingle();
 
-    if (!error && data) {
-      const row = data as {
-        sos_primary_contact_member_id?: string | null;
-        sos_recipient_member_ids?: string[] | null;
-        sos_selected_hospital_id?: string | null;
-        sos_notifications_consent?: boolean | null;
-        sos_test_mode?: boolean | null;
-      };
+    let rowData: Record<string, unknown> | null =
+      (queryRes.data as Record<string, unknown> | null) ?? null;
+
+    if (queryRes.error && isMissingTableOrColumnError(queryRes.error)) {
+      const fallbackRes = await supabase
+        .from('user_notification_preferences')
+        .select(
+          'sos_primary_contact_member_id, sos_recipient_member_ids, sos_selected_hospital_id, sos_notifications_consent, sos_test_mode'
+        )
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (!fallbackRes.error && fallbackRes.data) {
+        rowData = fallbackRes.data as Record<string, unknown>;
+      } else {
+        rowData = null;
+      }
+    }
+
+    if (rowData) {
+      const rawMode = rowData.sos_mode;
+      const resolvedMode: SOSMode =
+        rawMode === 'simulation' ||
+        rawMode === 'family_test' ||
+        rawMode === 'active'
+          ? rawMode
+          : rowData.sos_test_mode === false
+            ? 'active'
+            : cached?.sosMode ?? 'family_test';
+
       const resolved: UserSosSettings = {
-        primaryContactMemberId: row.sos_primary_contact_member_id ?? null,
-        recipientMemberIds: Array.isArray(row.sos_recipient_member_ids)
-          ? row.sos_recipient_member_ids
+        primaryContactMemberId:
+          typeof rowData.sos_primary_contact_member_id === 'string'
+            ? rowData.sos_primary_contact_member_id
+            : null,
+        recipientMemberIds: Array.isArray(rowData.sos_recipient_member_ids)
+          ? (rowData.sos_recipient_member_ids as string[])
           : [],
-        selectedHospitalId: row.sos_selected_hospital_id ?? null,
-        sosNotificationsConsent: row.sos_notifications_consent === true,
-        isTestMode: row.sos_test_mode !== false,
+        selectedHospitalId:
+          typeof rowData.sos_selected_hospital_id === 'string'
+            ? rowData.sos_selected_hospital_id
+            : null,
+        sosNotificationsConsent: rowData.sos_notifications_consent === true,
+        sosMode: resolvedMode,
+        isTestMode: resolvedMode !== 'active',
       };
       await writeStorageAsync(
         getSosSettingsCacheKey(userId),
@@ -224,7 +294,7 @@ export async function loadUserSosSettings(
       return resolved;
     }
   } catch {
-    // Fallback ke cache lokal bila migration 08 belum dijalankan
+    // Fallback ke cache lokal bila migration belum dijalankan
   }
 
   return cached ?? { ...DEFAULT_USER_SOS_SETTINGS };
@@ -234,6 +304,15 @@ export async function saveUserSosSettings(
   userId: string,
   settings: UserSosSettings
 ): Promise<UserSosSettings> {
+  const resolvedMode: SOSMode =
+    settings.sosMode === 'simulation' ||
+    settings.sosMode === 'family_test' ||
+    settings.sosMode === 'active'
+      ? settings.sosMode
+      : settings.isTestMode
+        ? 'family_test'
+        : 'active';
+
   const sanitized: UserSosSettings = {
     primaryContactMemberId: settings.primaryContactMemberId || null,
     recipientMemberIds: Array.from(
@@ -241,7 +320,8 @@ export async function saveUserSosSettings(
     ),
     selectedHospitalId: settings.selectedHospitalId || null,
     sosNotificationsConsent: settings.sosNotificationsConsent === true,
-    isTestMode: settings.isTestMode === true,
+    sosMode: resolvedMode,
+    isTestMode: resolvedMode !== 'active',
   };
 
   await writeStorageAsync(
@@ -251,24 +331,54 @@ export async function saveUserSosSettings(
 
   if (userId.trim()) {
     try {
-      await supabase.from('user_notification_preferences').upsert(
-        {
-          user_id: userId,
-          sos_primary_contact_member_id: sanitized.primaryContactMemberId,
-          sos_recipient_member_ids: sanitized.recipientMemberIds,
-          sos_selected_hospital_id: sanitized.selectedHospitalId,
-          sos_notifications_consent: sanitized.sosNotificationsConsent,
-          sos_test_mode: sanitized.isTestMode,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' }
-      );
+      const nowIso = new Date().toISOString();
+      const { error } = await supabase
+        .from('user_notification_preferences')
+        .upsert(
+          {
+            user_id: userId,
+            sos_primary_contact_member_id: sanitized.primaryContactMemberId,
+            sos_recipient_member_ids: sanitized.recipientMemberIds,
+            sos_selected_hospital_id: sanitized.selectedHospitalId,
+            sos_notifications_consent: sanitized.sosNotificationsConsent,
+            sos_test_mode: sanitized.isTestMode,
+            sos_mode: sanitized.sosMode,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id' }
+        );
+
+      if (error && isMissingTableOrColumnError(error)) {
+        await supabase.from('user_notification_preferences').upsert(
+          {
+            user_id: userId,
+            sos_primary_contact_member_id: sanitized.primaryContactMemberId,
+            sos_recipient_member_ids: sanitized.recipientMemberIds,
+            sos_selected_hospital_id: sanitized.selectedHospitalId,
+            sos_notifications_consent: sanitized.sosNotificationsConsent,
+            sos_test_mode: sanitized.isTestMode,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id' }
+        );
+      }
     } catch {
-      // Cache lokal tetap tersimpan jika migration 08 belum diterapkan
+      // Cache lokal tetap tersimpan jika migration belum diterapkan
     }
   }
 
   return sanitized;
+}
+
+function computeReadinessStatus(params: {
+  hasVerifiedAccount: boolean;
+  hasConsent: boolean;
+  hasPushToken: boolean;
+}): FamilyPushReadinessStatus {
+  if (!params.hasVerifiedAccount) return 'no_account';
+  if (!params.hasConsent) return 'permission_missing';
+  if (!params.hasPushToken) return 'device_unregistered';
+  return 'ready';
 }
 
 /**
@@ -288,6 +398,8 @@ export async function getVerifiedFamilySosRecipientStatuses(
       hasVerifiedAccount: linked,
       hasConsent: false,
       hasPushToken: false,
+      activeDeviceCount: 0,
+      readinessStatus: linked ? 'permission_missing' : 'no_account',
       isEligibleForPush: false,
     };
   }
@@ -314,15 +426,28 @@ export async function getVerifiedFamilySosRecipientStatuses(
       has_verified_account: boolean;
       has_consent: boolean;
       has_push_token: boolean;
+      active_device_count?: number;
     }>) {
       const eligible =
         row.has_verified_account && row.has_consent && row.has_push_token;
+      const activeDevices =
+        typeof row.active_device_count === 'number'
+          ? row.active_device_count
+          : row.has_push_token
+            ? 1
+            : 0;
       fallbackMap[row.member_id] = {
         memberId: row.member_id,
         linkedUserId: row.linked_user_id,
         hasVerifiedAccount: row.has_verified_account,
         hasConsent: row.has_consent,
         hasPushToken: row.has_push_token,
+        activeDeviceCount: activeDevices,
+        readinessStatus: computeReadinessStatus({
+          hasVerifiedAccount: row.has_verified_account,
+          hasConsent: row.has_consent,
+          hasPushToken: row.has_push_token,
+        }),
         isEligibleForPush: eligible,
       };
     }
@@ -499,17 +624,29 @@ export async function createUserSOSEvent(
       : null;
   const hasValidCoords = validLatitude !== null && validLongitude !== null;
 
+  const effectiveMode: SOSMode = params.sosMode;
+  const isNonLiveMode = effectiveMode !== 'active';
+
   const locationSummary = hasValidCoords
-    ? `${params.isTestMode ? '[MODE PENGUJIAN] ' : ''}Koordinat perangkat${
+    ? `${
+        effectiveMode === 'simulation'
+          ? '[SIMULASI] '
+          : effectiveMode === 'family_test'
+            ? '[UJI NOTIFIKASI] '
+            : ''
+      }Koordinat perangkat${
         typeof params.locationAccuracy === 'number'
           ? ` (Akurasi ±${Math.round(params.locationAccuracy)} m)`
           : ''
       }`
     : 'Lokasi perangkat tidak dilampirkan';
 
-  const modePrefix = params.isTestMode
-    ? `${SIMULATION_TAG} ${TEST_MODE_TAG}`
-    : `${SIMULATION_TAG}`;
+  const modePrefix =
+    effectiveMode === 'simulation'
+      ? `${SIMULATION_TAG} ${TEST_MODE_TAG}`
+      : effectiveMode === 'family_test'
+        ? `${SIMULATION_TAG}`
+        : '';
   const hospitalNote = hospitalSimLabel
     ? ` Tujuan faskes: ${hospitalSimLabel} (tidak menghubungi RS sungguhan).`
     : '';
@@ -517,7 +654,7 @@ export async function createUserSOSEvent(
     ? ` Catatan: ${params.userNotes.trim()}`
     : '';
 
-  const structuredNotes = `${modePrefix} ${CHANNEL_FAMILY_TAG} Kontak utama: ${contactLabel}.${hospitalNote}${extraUserNotes}`;
+  const structuredNotes = `${modePrefix ? `${modePrefix} ` : ''}${CHANNEL_FAMILY_TAG} Kontak utama: ${contactLabel}.${hospitalNote}${extraUserNotes}`;
 
   const basePayload = {
     user_id: userId,
@@ -536,7 +673,8 @@ export async function createUserSOSEvent(
 
   const extendedPayload = {
     ...basePayload,
-    is_test_mode: params.isTestMode,
+    is_test_mode: isNonLiveMode,
+    sos_mode: effectiveMode,
     selected_hospital_id: params.selectedHospitalId,
     selected_hospital_name: hospitalSimLabel,
     primary_contact_name: contactLabel,
@@ -555,6 +693,16 @@ export async function createUserSOSEvent(
       .insert([extendedPayload])
       .select('*')
       .single();
+
+    if (insertRes.error && isMissingTableOrColumnError(insertRes.error)) {
+      const withoutModePayload = { ...extendedPayload };
+      delete (withoutModePayload as { sos_mode?: SOSMode }).sos_mode;
+      insertRes = await supabase
+        .from('sos_requests')
+        .insert([withoutModePayload])
+        .select('*')
+        .single();
+    }
 
     if (insertRes.error && isMissingTableOrColumnError(insertRes.error)) {
       insertRes = await supabase
@@ -581,15 +729,17 @@ export async function createUserSOSEvent(
     } else {
       savedRecord = {
         ...(insertRes.data as SOSRequest),
-        is_test_mode: params.isTestMode,
+        is_test_mode: isNonLiveMode,
+        sos_mode: effectiveMode,
         selected_hospital_id: params.selectedHospitalId,
         selected_hospital_name: hospitalSimLabel,
         primary_contact_name: contactLabel,
       };
       savedToSupabase = true;
-      storageMessage = params.isTestMode
-        ? 'Mode Pengujian SOS tercatat di Supabase (Admin SOS Monitoring). Tidak ada panggilan atau push nyata yang dikirim.'
-        : 'Kejadian SOS berhasil dicatat di Supabase dan terpantau pada Admin SOS Monitoring.';
+      storageMessage =
+        effectiveMode === 'simulation'
+          ? 'Simulasi SOS tercatat di Supabase.'
+          : 'Kejadian SOS berhasil disimpan di Supabase.';
       sessionSimulationStore = [
         savedRecord,
         ...sessionSimulationStore.filter((item) => item.id !== savedRecord?.id),
@@ -610,51 +760,103 @@ export async function createUserSOSEvent(
     }
   }
 
-  // Kirim push ke anggota keluarga terverifikasi via backend Edge Function HANYA jika BUKAN Mode Pengujian
+  // Kirim push ke SELURUH anggota grup keluarga pada mode 'family_test' & 'active'.
+  // JANGAN PERNAH menganggap penyimpanan database (HTTP 201) sebagai keberhasilan pengiriman push!
+  let pushAttempted = false;
+  let pushSucceeded = false;
+  let targetFamilyCount = 0;
+  let readyFamilyCount = 0;
   let pushDispatchedCount = 0;
+  let pushFailedCount = 0;
+  let pushTicketIds: string[] = [];
+  let failureReasons: string[] = [];
   let pushStatusMessage =
-    'Mode Pengujian aktif: tidak ada notifikasi push darurat nyata yang dikirim ke keluarga.';
+    'Mode Simulasi SOS: tidak ada notifikasi eksternal yang dikirim.';
 
-  if (!params.isTestMode) {
+  if (effectiveMode !== 'simulation') {
     if (!savedToSupabase || !savedRecord) {
       pushStatusMessage =
-        'Notifikasi push keluarga dilewati karena kejadian SOS belum tersimpan di server Supabase.';
-    } else if (params.recipientMemberIds.length === 0) {
-      pushStatusMessage =
-        'Tidak ada penerima keluarga yang dipilih untuk notifikasi push.';
+        'Notifikasi keluarga tidak dapat dikirim karena kejadian SOS belum tersimpan di Supabase.';
     } else {
+      pushAttempted = true;
       try {
         const { data: fnData, error: fnError } =
           await supabase.functions.invoke('send-sos-family-push', {
             body: {
+              action: 'activate',
               sosRequestId: savedRecord.id,
+              sosMode: effectiveMode,
               recipientMemberIds: params.recipientMemberIds,
             },
           });
 
         if (fnError) {
+          failureReasons = [
+            fnError.message ||
+              'Edge Function send-sos-family-push belum di-deploy atau tidak dapat dijangkau.',
+          ];
           pushStatusMessage =
-            'Backend Edge Function `send-sos-family-push` belum aktif atau belum dapat dijangkau. Kejadian SOS tetap tercatat di database.';
+            'Kejadian SOS tersimpan, tetapi notifikasi keluarga GAGAL dikirim: layanan backend `send-sos-family-push` belum aktif/terjangkau.';
         } else {
           const parsed = (fnData ?? {}) as {
+            ok?: boolean;
             sentCount?: number;
+            failedCount?: number;
+            targetFamilyCount?: number;
+            readyFamilyCount?: number;
+            notifiedUserIds?: string[];
+            ticketIds?: string[];
+            failureReasons?: string[];
             message?: string;
             error?: string;
           };
+
+          targetFamilyCount =
+            typeof parsed.targetFamilyCount === 'number'
+              ? parsed.targetFamilyCount
+              : 0;
+          readyFamilyCount =
+            typeof parsed.readyFamilyCount === 'number'
+              ? parsed.readyFamilyCount
+              : 0;
           pushDispatchedCount =
             typeof parsed.sentCount === 'number' ? parsed.sentCount : 0;
+          pushFailedCount =
+            typeof parsed.failedCount === 'number' ? parsed.failedCount : 0;
+          pushTicketIds = Array.isArray(parsed.ticketIds)
+            ? parsed.ticketIds
+            : [];
+          failureReasons = Array.isArray(parsed.failureReasons)
+            ? parsed.failureReasons
+            : parsed.error
+              ? [parsed.error]
+              : [];
+          pushSucceeded = pushDispatchedCount > 0;
+
           pushStatusMessage =
             parsed.message ||
             parsed.error ||
-            `Notifikasi push diproses untuk ${pushDispatchedCount} akun keluarga terverifikasi.`;
+            (pushSucceeded
+              ? `Notifikasi dikirim ke ${pushDispatchedCount} perangkat anggota keluarga.`
+              : 'Notifikasi belum berhasil dikirim ke perangkat anggota keluarga.');
+
           savedRecord = {
             ...savedRecord,
-            notified_family_count: pushDispatchedCount,
+            notified_family_count: Array.isArray(parsed.notifiedUserIds)
+              ? parsed.notifiedUserIds.length
+              : pushDispatchedCount,
+            notified_user_ids: Array.isArray(parsed.notifiedUserIds)
+              ? parsed.notifiedUserIds
+              : savedRecord.notified_user_ids,
           };
         }
-      } catch {
-        pushStatusMessage =
-          'Edge Function `send-sos-family-push` belum tersedia. Kejadian SOS tetap tersimpan aman di Supabase.';
+      } catch (invokeErr: unknown) {
+        const errMsg =
+          invokeErr instanceof Error
+            ? invokeErr.message
+            : 'Edge Function send-sos-family-push belum tersedia.';
+        failureReasons = [errMsg];
+        pushStatusMessage = `Kejadian SOS tersimpan, tetapi pengiriman notifikasi keluarga gagal (${errMsg}).`;
       }
     }
   }
@@ -663,9 +865,89 @@ export async function createUserSOSEvent(
     record: savedRecord as SOSRequest,
     savedToSupabase,
     storageMessage,
+    pushAttempted,
+    pushSucceeded,
+    targetFamilyCount,
+    readyFamilyCount,
     pushDispatchedCount,
+    pushFailedCount,
+    pushTicketIds,
+    failureReasons,
     pushStatusMessage,
   };
+}
+
+/**
+ * Memeriksa status Expo Push Receipts untuk kejadian SOS tertentu melalui Edge Function.
+ */
+export async function checkSosPushReceipts(
+  sosRequestId: string
+): Promise<CheckSOSReceiptsResult> {
+  try {
+    const { data, error } = await supabase.functions.invoke(
+      'send-sos-family-push',
+      {
+        body: {
+          action: 'check_receipts',
+          sosRequestId,
+        },
+      }
+    );
+
+    if (error || !data) {
+      return {
+        checkedCount: 0,
+        okCount: 0,
+        errorCount: 0,
+        pendingCount: 0,
+        failureReasons: [error?.message || 'Gagal memeriksa receipt push.'],
+        message: 'Belum dapat memeriksa receipt pengiriman dari Expo Push API.',
+      };
+    }
+
+    const parsed = data as Partial<CheckSOSReceiptsResult>;
+    return {
+      checkedCount: parsed.checkedCount ?? 0,
+      okCount: parsed.okCount ?? 0,
+      errorCount: parsed.errorCount ?? 0,
+      pendingCount: parsed.pendingCount ?? 0,
+      failureReasons: Array.isArray(parsed.failureReasons)
+        ? parsed.failureReasons
+        : [],
+      message: parsed.message || 'Status receipt berhasil diperiksa.',
+    };
+  } catch {
+    return {
+      checkedCount: 0,
+      okCount: 0,
+      errorCount: 0,
+      pendingCount: 0,
+      failureReasons: ['Gagal menghubungi layanan pemeriksaan receipt.'],
+      message: 'Gagal memeriksa status receipt pengiriman.',
+    };
+  }
+}
+
+/**
+ * Mengambil riwayat log pengiriman push untuk suatu kejadian SOS (sesuai RLS).
+ */
+export async function getSosNotificationLogs(
+  sosRequestId: string
+): Promise<SOSNotificationLogEntry[]> {
+  try {
+    const { data, error } = await supabase
+      .from('sos_notification_logs')
+      .select('*')
+      .eq('sos_request_id', sosRequestId)
+      .order('created_at', { ascending: false });
+
+    if (error || !Array.isArray(data)) {
+      return [];
+    }
+    return data as SOSNotificationLogEntry[];
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -684,8 +966,40 @@ export async function endOwnSOSEvent(
 
   const updated = await updateOwnSOSStatus(record.id, nextStatus);
 
+  // Hentikan & bersihkan notifikasi lokal status aktif SOS di perangkat pengguna (jika ada)
+  if (Platform.OS !== 'web') {
+    try {
+      const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+      for (const req of scheduled) {
+        if (
+          req.identifier.toLowerCase().includes('sos') ||
+          (req.content?.data as Record<string, unknown> | undefined)
+            ?.screen === 'emergency-sos'
+        ) {
+          await Notifications.cancelScheduledNotificationAsync(req.identifier);
+        }
+      }
+      const presented = await Notifications.getPresentedNotificationsAsync();
+      for (const notif of presented) {
+        if (
+          notif.request.identifier.toLowerCase().includes('sos') ||
+          (notif.request.content?.data as Record<string, unknown> | undefined)
+            ?.screen === 'emergency-sos'
+        ) {
+          await Notifications.dismissNotificationAsync(
+            notif.request.identifier
+          );
+        }
+      }
+    } catch {
+      // Abaikan jika platform tidak mendukung pembatalan/dismissal notifikasi tertentu
+    }
+  }
+
+  const effectiveRecordMode: SOSMode =
+    record.sos_mode ?? (record.is_test_mode === true ? 'simulation' : 'active');
   const hadRealFamilyAlert =
-    record.is_test_mode !== true &&
+    effectiveRecordMode !== 'simulation' &&
     !record.id.startsWith('sim-') &&
     ((record.notified_family_count ?? 0) > 0 ||
       (Array.isArray(record.notified_user_ids) &&
@@ -695,9 +1009,10 @@ export async function endOwnSOSEvent(
     return {
       record: updated,
       notifiedFamilyCount: 0,
-      familyNoticeMessage: record.is_test_mode
-        ? 'Mode Pengujian: status SOS diperbarui tanpa mengirim push ke keluarga.'
-        : 'Status SOS diperbarui di Supabase dan tersinkron ke dashboard admin.',
+      familyNoticeMessage:
+        effectiveRecordMode === 'simulation'
+          ? 'Simulasi SOS: status diperbarui tanpa pengiriman notifikasi eksternal.'
+          : 'Status SOS diperbarui di Supabase dan tersinkron ke dashboard admin.',
     };
   }
 
@@ -708,6 +1023,7 @@ export async function endOwnSOSEvent(
         body: {
           action: 'ended',
           sosRequestId: record.id,
+          sosMode: effectiveRecordMode,
           endedStatus: nextStatus,
         },
       }
@@ -731,7 +1047,7 @@ export async function endOwnSOSEvent(
       notifiedFamilyCount: sentCount,
       familyNoticeMessage:
         parsed.message ||
-        `Informasi penghentian SOS dikirim ke ${sentCount} anggota keluarga.`,
+        `Permintaan notifikasi penghentian SOS dikirim ke layanan push untuk ${sentCount} perangkat keluarga.`,
     };
   } catch {
     return {
@@ -1195,12 +1511,14 @@ export async function getUserSOSSimulations(): Promise<{
     throw new Error(error.message || 'Gagal memuat riwayat Emergency SOS.');
   }
 
-  // Filter hanya milik sendiri atau yang menargetkan akun ini (dan belum di-soft-delete pemiliknya)
+  // Filter milik sendiri, yang menargetkan akun ini, atau kejadian keluarga satu grup (sudah diverifikasi RLS)
   const scoped = ((data as SOSRequest[]) || []).filter(
     (item) =>
       (item.user_id === user.id ||
         (Array.isArray(item.notified_user_ids) &&
-          item.notified_user_ids.includes(user.id))) &&
+          item.notified_user_ids.includes(user.id)) ||
+        item.sos_mode === 'family_test' ||
+        item.sos_mode === 'active') &&
       isVisibleToUser(item)
   );
 

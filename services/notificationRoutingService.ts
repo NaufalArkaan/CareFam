@@ -27,6 +27,7 @@ export type AllowedNotificationRoute =
   | '/push-notifications'
   | '/hospital-finder'
   | '/emergency-sos'
+  | `/emergency-sos?sosId=${string}`
   | '/education'
   | `/education/${string}`
   | '/admin/dashboard'
@@ -214,6 +215,23 @@ export function resolveNotificationPayload(
   // 1. Cek allowlist rute statis User
   const staticUserRoute = ALLOWED_STATIC_USER_ROUTES[screenKey];
   if (staticUserRoute) {
+    // Jika notifikasi SOS membawa sosId tervalidasi, arahkan langsung ke detail kejadian SOS tersebut
+    if (screenKey === 'emergency-sos' && isValidRouteParamId(data.sosId)) {
+      const cleanSosId = data.sosId.trim();
+      const sosDetailRoute: AllowedNotificationRoute = `/emergency-sos?sosId=${cleanSosId}`;
+      return {
+        isValid: true,
+        status: 'valid',
+        targetRoute: sosDetailRoute,
+        fallbackRoute,
+        resolvedRoute: sosDetailRoute,
+        screenKey,
+        payloadType: validatedType,
+        validatedParamId: cleanSosId,
+        reason: `Screen 'emergency-sos' dengan sosId tervalidasi dipetakan ke ${sosDetailRoute}.`,
+      };
+    }
+
     return {
       isValid: true,
       status: 'valid',
@@ -457,7 +475,11 @@ export function routeToNotificationDestination(
   const resolution = resolveNotificationPayload(data, { isAdmin });
   const destination = resolution.resolvedRoute;
 
-  if (currentPathname && currentPathname === destination) {
+  if (
+    currentPathname &&
+    currentPathname === destination &&
+    !destination.includes('?')
+  ) {
     return {
       navigated: false,
       outcome: 'already_on_destination',

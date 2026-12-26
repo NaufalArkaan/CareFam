@@ -145,12 +145,12 @@ export const SplashScreenView: React.FC<SplashScreenViewProps> = ({
       ]}
       pointerEvents="auto"
     >
-      {/* Background White-to-Blue Gradient: Dominan Putih Bersih di Tengah */}
+      {/* Background Soft Light-Blue Gradient Konsisten dengan Dashboard CareFam */}
       <LinearGradient
-        colors={["#EAF4FF", "#FFFFFF", "#FFFFFF", "#EAF4FF", "#D0E6FF"]}
-        locations={[0, 0.22, 0.72, 0.88, 1]}
-        start={{ x: 0.1, y: 0 }}
-        end={{ x: 0.9, y: 1 }}
+        colors={["#CFE4FA", "#E5F0FC", "#F7FAFE"]}
+        locations={[0, 0.56, 1]}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
         style={styles.gradientContainer}
       >
         {/* Layer 1: Pusat Cahaya Putih Bersih */}
@@ -214,13 +214,13 @@ export const SplashScreenView: React.FC<SplashScreenViewProps> = ({
             ]}
           >
             <Image
-              source={require("../../assets/images/carefam-logo-card.png")}
+              source={require("../../assets/images/splash-icon.png")}
               style={styles.logoCardImage}
               resizeMode="contain"
             />
           </Animated.View>
 
-          {/* Teks Nama Brand, Tagline, dan 3 Dots Indikator */}
+          {/* Identitas Brand Minimalis tanpa teks berlebihan */}
           <Animated.View
             style={[
               styles.textContainer,
@@ -231,14 +231,6 @@ export const SplashScreenView: React.FC<SplashScreenViewProps> = ({
             ]}
           >
             <Text style={styles.brandName}>CareFam</Text>
-            <Text style={styles.tagline}>Healthcare for Your Family</Text>
-
-            {/* 3 Dots Indikator (Sesuai Desain Referensi) */}
-            <View style={styles.dotsRow}>
-              <View style={[styles.dot, styles.dotInactive]} />
-              <View style={[styles.dot, styles.dotActive]} />
-              <View style={[styles.dot, styles.dotInactive]} />
-            </View>
           </Animated.View>
         </View>
       </LinearGradient>

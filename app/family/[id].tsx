@@ -16,9 +16,15 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../../context/AuthContext';
 import { deleteStoredFamilyMember } from '../../data/familyMembers';
 import {
-  deleteFamilyMember,
+  canEditFamilyMember,
+  canRemoveFamilyMember,
+  FamilyGroupSummary,
   getFamilyMemberDetail,
+  getMyFamilyGroups,
+  leaveFamilyGroup,
   loadMonitoredFamilyMemberId,
+  removeFamilyMemberFromGroup,
+  resolveEffectiveMemberRole,
   saveMonitoredFamilyMemberId,
   subscribeMonitoredFamilyMember,
 } from '../../services/familyService';
@@ -38,9 +44,10 @@ function getMemberInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-function formatIndonesianBirthDate(raw: string): string {
+function formatIndonesianBirthDate(raw?: string | null): string {
+  if (!raw || !raw.trim()) return 'Belum diisi';
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
-  if (!match) return raw || 'Belum diisi';
+  if (!match) return raw;
   const year = Number.parseInt(match[1], 10);
   const monthIdx = Number.parseInt(match[2], 10) - 1;
   const day = Number.parseInt(match[3], 10);
@@ -69,6 +76,7 @@ export default function FamilyMemberDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
 
   const [member, setMember] = useState<FamilyMember | null>(null);
+  const [familyGroups, setFamilyGroups] = useState<FamilyGroupSummary[]>([]);
   const [monitoredMemberId, setMonitoredMemberId] = useState<string | null>(
     null
   );
@@ -87,10 +95,12 @@ export default function FamilyMemberDetailScreen() {
       activeUserId
         ? loadMonitoredFamilyMemberId(activeUserId)
         : Promise.resolve(null),
+      getMyFamilyGroups(),
     ])
-      .then(([dbMember, savedMonitoredId]) => {
+      .then(([dbMember, savedMonitoredId, groups]) => {
         if (!isMounted) return;
         setMember(dbMember);
+        setFamilyGroups(groups);
         setMonitoredMemberId(
           typeof savedMonitoredId === 'string' ? savedMonitoredId : null
         );
@@ -114,6 +124,22 @@ export default function FamilyMemberDetailScreen() {
   }, [activeUserId]);
 
   const isMonitored = Boolean(member && monitoredMemberId === member.id);
+  const effectiveRole = member
+    ? resolveEffectiveMemberRole(member, familyGroups)
+    : 'member';
+  const canEdit = Boolean(
+    member && canEditFamilyMember(member, activeUserId, familyGroups)
+  );
+  const canRemove = Boolean(
+    member && canRemoveFamilyMember(member, activeUserId, familyGroups)
+  );
+  const isSelfRegularMember = Boolean(
+    member &&
+      member.userId &&
+      member.userId === activeUserId &&
+      effectiveRole === 'member' &&
+      member.familyId
+  );
 
   const handleToggleMonitoring = async (enable: boolean) => {
     if (!member || !activeUserId) return;
@@ -132,14 +158,19 @@ export default function FamilyMemberDetailScreen() {
     }
   };
 
-  const handleDelete = () => {
-    if (!member || isDeleting) return;
+  const handleRemoveOrDelete = () => {
+    if (!member || isDeleting || !canRemove) return;
+    const isLinked = Boolean(member.userId);
+    const title = isLinked ? 'Keluarkan dari Grup' : 'Hapus Anggota Keluarga';
+    const message = isLinked
+      ? `Keluarkan "${member.name}" dari grup keluarga? Akun CareFam dan nomor teleponnya tetap aman, tetapi tidak lagi terhubung ke grup ini.`
+      : `Apakah Anda yakin ingin menghapus "${member.name}"? Tindakan ini tidak dapat dibatalkan.`;
 
-    const executeDelete = async () => {
+    const executeRemove = async () => {
       setIsDeleting(true);
       try {
         deleteStoredFamilyMember(member.id);
-        await deleteFamilyMember(member.id);
+        await removeFamilyMemberFromGroup(member.id);
         void triggerSuccessHaptic();
         router.replace('/family');
       } catch (err: unknown) {
@@ -147,11 +178,11 @@ export default function FamilyMemberDetailScreen() {
         const msg =
           err instanceof Error
             ? err.message
-            : 'Terjadi kesalahan saat menghapus anggota keluarga.';
+            : 'Terjadi kesalahan saat mengeluarkan anggota keluarga.';
         if (Platform.OS === 'web') {
-          window.alert(`Gagal menghapus: ${msg}`);
+          window.alert(`Gagal: ${msg}`);
         } else {
-          Alert.alert('Gagal Menghapus', msg);
+          Alert.alert('Gagal', msg);
         }
       } finally {
         setIsDeleting(false);
@@ -160,29 +191,64 @@ export default function FamilyMemberDetailScreen() {
 
     if (Platform.OS === 'web') {
       const ok =
-        typeof window !== 'undefined'
-          ? window.confirm(
-              `Apakah Anda yakin ingin menghapus "${member.name}" dari daftar keluarga?`
-            )
-          : true;
-      if (ok) void executeDelete();
+        typeof window !== 'undefined' ? window.confirm(message) : true;
+      if (ok) void executeRemove();
       return;
     }
 
-    Alert.alert(
-      'Hapus Anggota Keluarga',
-      `Apakah Anda yakin ingin menghapus "${member.name}"? Tindakan ini tidak dapat dibatalkan.`,
-      [
-        { text: 'Batal', style: 'cancel' },
-        {
-          text: 'Hapus',
-          style: 'destructive',
-          onPress: () => {
-            void executeDelete();
-          },
+    Alert.alert(title, message, [
+      { text: 'Batal', style: 'cancel' },
+      {
+        text: isLinked ? 'Keluarkan' : 'Hapus',
+        style: 'destructive',
+        onPress: () => {
+          void executeRemove();
         },
-      ]
-    );
+      },
+    ]);
+  };
+
+  const handleLeaveGroupSelf = () => {
+    if (!member?.familyId || isDeleting || !isSelfRegularMember) return;
+    const message =
+      'Keluar dari grup keluarga ini? Anda tidak akan lagi menerima notifikasi SOS dari grup ini.';
+
+    const executeLeave = async () => {
+      setIsDeleting(true);
+      try {
+        await leaveFamilyGroup(member.familyId!);
+        void triggerSuccessHaptic();
+        router.replace('/family');
+      } catch (err: unknown) {
+        void triggerErrorHaptic();
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal keluar dari grup keluarga.';
+        if (Platform.OS === 'web') window.alert(msg);
+        else Alert.alert('Gagal', msg);
+      } finally {
+        setIsDeleting(false);
+      }
+    };
+
+    if (Platform.OS === 'web') {
+      const ok =
+        typeof window !== 'undefined' ? window.confirm(message) : true;
+      if (ok) void executeLeave();
+      return;
+    }
+
+    Alert.alert('Keluar dari Grup', message, [
+      { text: 'Batal', style: 'cancel' },
+      {
+        text: 'Keluar',
+        style: 'destructive',
+        onPress: () => {
+          void executeLeave();
+        },
+      },
+    ]);
   };
 
   const infoRows: Array<{
@@ -192,6 +258,16 @@ export default function FamilyMemberDetailScreen() {
     value: string;
   }> = member
     ? [
+        {
+          key: 'accessRole',
+          icon: 'shield-checkmark-outline',
+          label: 'Peran Akses',
+          value: member.userId
+            ? effectiveRole === 'owner'
+              ? 'Pemilik Grup'
+              : 'Anggota Grup'
+            : 'Profil Tanpa Akun',
+        },
         {
           key: 'birthDate',
           icon: 'calendar-outline',
@@ -386,48 +462,94 @@ export default function FamilyMemberDetailScreen() {
               ))}
             </View>
 
-            {/* Aksi Edit & Hapus */}
-            <View style={styles.detailActionsRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Edit profil anggota"
-                onPress={() => {
-                  void triggerLightImpact();
-                  router.push(`/family/edit?id=${member.id}`);
-                }}
-                style={({ pressed }) => [
-                  styles.detailEditBtn,
-                  pressed && { opacity: 0.85 },
-                ]}
-              >
-                <Ionicons name="create-outline" size={17} color="#FFFFFF" />
-                <Text style={styles.detailEditBtnText}>Edit Profil</Text>
-              </Pressable>
+            {/* Aksi Edit & Pengelolaan Keanggotaan sesuai Hak Akses */}
+            {canEdit || canRemove || isSelfRegularMember ? (
+              <View style={styles.detailActionsRow}>
+                {canEdit ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Edit profil anggota"
+                    onPress={() => {
+                      void triggerLightImpact();
+                      router.push(`/family/edit?id=${member.id}`);
+                    }}
+                    style={({ pressed }) => [
+                      styles.detailEditBtn,
+                      pressed && { opacity: 0.85 },
+                    ]}
+                  >
+                    <Ionicons name="create-outline" size={17} color="#FFFFFF" />
+                    <Text style={styles.detailEditBtnText}>Edit Profil</Text>
+                  </Pressable>
+                ) : null}
 
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Hapus anggota keluarga"
-                disabled={isDeleting}
-                onPress={handleDelete}
-                style={({ pressed }) => [
-                  styles.detailDeleteBtn,
-                  (pressed || isDeleting) && { opacity: 0.75 },
-                ]}
-              >
-                {isDeleting ? (
-                  <ActivityIndicator size="small" color={familyColors.danger} />
-                ) : (
-                  <>
-                    <Ionicons
-                      name="trash-outline"
-                      size={17}
-                      color={familyColors.danger}
-                    />
-                    <Text style={styles.detailDeleteBtnText}>Hapus</Text>
-                  </>
-                )}
-              </Pressable>
-            </View>
+                {canRemove ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      member.userId
+                        ? 'Keluarkan anggota dari grup'
+                        : 'Hapus anggota keluarga'
+                    }
+                    disabled={isDeleting}
+                    onPress={handleRemoveOrDelete}
+                    style={({ pressed }) => [
+                      styles.detailDeleteBtn,
+                      (pressed || isDeleting) && { opacity: 0.75 },
+                    ]}
+                  >
+                    {isDeleting ? (
+                      <ActivityIndicator
+                        size="small"
+                        color={familyColors.danger}
+                      />
+                    ) : (
+                      <>
+                        <Ionicons
+                          name={
+                            member.userId ? 'exit-outline' : 'trash-outline'
+                          }
+                          size={17}
+                          color={familyColors.danger}
+                        />
+                        <Text style={styles.detailDeleteBtnText}>
+                          {member.userId ? 'Keluarkan' : 'Hapus'}
+                        </Text>
+                      </>
+                    )}
+                  </Pressable>
+                ) : isSelfRegularMember ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Keluar dari grup keluarga"
+                    disabled={isDeleting}
+                    onPress={handleLeaveGroupSelf}
+                    style={({ pressed }) => [
+                      styles.detailDeleteBtn,
+                      (pressed || isDeleting) && { opacity: 0.75 },
+                    ]}
+                  >
+                    {isDeleting ? (
+                      <ActivityIndicator
+                        size="small"
+                        color={familyColors.danger}
+                      />
+                    ) : (
+                      <>
+                        <Ionicons
+                          name="exit-outline"
+                          size={17}
+                          color={familyColors.danger}
+                        />
+                        <Text style={styles.detailDeleteBtnText}>
+                          Keluar Grup
+                        </Text>
+                      </>
+                    )}
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
           </>
         )}
       </ScrollView>

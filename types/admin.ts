@@ -309,12 +309,51 @@ export interface UpdateReportStatusParams {
 // ===== SOS Monitoring =====
 export type SOSEmergencyType = 'medis' | 'lansia' | 'kecelakaan' | 'anak' | 'lainnya';
 export type SOSStatus = 'active' | 'responding' | 'resolved' | 'cancelled';
+export type SOSMode = 'simulation' | 'family_test' | 'active';
+export type FamilyPushReadinessStatus =
+  | 'ready'
+  | 'device_unregistered'
+  | 'permission_missing'
+  | 'no_account';
 
 export interface SOSFamilyResponse {
   user_id: string;
   responder_name: string;
   note: string;
   responded_at: string;
+}
+
+export interface SOSPushDeliverySummary {
+  sos_mode?: SOSMode;
+  target_family_count?: number;
+  consented_family_count?: number;
+  ready_family_count?: number;
+  sent_device_count?: number;
+  failed_device_count?: number;
+  ticket_ids?: string[];
+  receipt_ok_count?: number;
+  receipt_error_count?: number;
+  failure_reasons?: string[];
+  last_checked_at?: string;
+}
+
+export interface SOSNotificationLogEntry {
+  id: string;
+  sos_request_id: string;
+  event_action: 'activate' | 'ended';
+  sos_mode: SOSMode;
+  recipient_user_id: string | null;
+  platform: string | null;
+  masked_token: string | null;
+  ticket_id: string | null;
+  ticket_status: 'ok' | 'error' | 'skipped' | 'pending';
+  ticket_error_code: string | null;
+  ticket_error_message: string | null;
+  receipt_status: 'ok' | 'error' | 'pending' | null;
+  receipt_error_code: string | null;
+  receipt_error_message: string | null;
+  receipt_checked_at: string | null;
+  created_at: string;
 }
 
 export interface SOSRequest {
@@ -334,14 +373,16 @@ export interface SOSRequest {
   resolved_at: string | null;
   created_at: string;
   updated_at: string;
-  // Kolom perluasan non-destructive Migration 08
+  // Kolom perluasan non-destructive Migration 08 & 19
   is_test_mode?: boolean;
+  sos_mode?: SOSMode;
   selected_hospital_id?: string | null;
   selected_hospital_name?: string | null;
   primary_contact_name?: string | null;
   notified_family_count?: number;
   notified_user_ids?: string[];
   family_responses?: SOSFamilyResponse[];
+  push_delivery_summary?: SOSPushDeliverySummary | null;
   hidden_by_user_at?: string | null;
 }
 
@@ -356,6 +397,7 @@ export interface UserSosSettings {
   recipientMemberIds: string[];
   selectedHospitalId: string | null;
   sosNotificationsConsent: boolean;
+  sosMode: SOSMode;
   isTestMode: boolean;
 }
 
@@ -365,6 +407,8 @@ export interface FamilySosRecipientStatus {
   hasVerifiedAccount: boolean;
   hasConsent: boolean;
   hasPushToken: boolean;
+  activeDeviceCount: number;
+  readinessStatus: FamilyPushReadinessStatus;
   isEligibleForPush: boolean;
 }
 
@@ -380,6 +424,7 @@ export interface CreateSOSEventParams {
   longitude?: number | null;
   locationAccuracy?: number | null;
   locationUsed: boolean;
+  sosMode: SOSMode;
   isTestMode: boolean;
 }
 
@@ -387,8 +432,24 @@ export interface CreateSOSEventResult {
   record: SOSRequest;
   savedToSupabase: boolean;
   storageMessage: string;
+  pushAttempted: boolean;
+  pushSucceeded: boolean;
+  targetFamilyCount: number;
+  readyFamilyCount: number;
   pushDispatchedCount: number;
+  pushFailedCount: number;
+  pushTicketIds: string[];
+  failureReasons: string[];
   pushStatusMessage: string;
+}
+
+export interface CheckSOSReceiptsResult {
+  checkedCount: number;
+  okCount: number;
+  errorCount: number;
+  pendingCount: number;
+  failureReasons: string[];
+  message: string;
 }
 
 export interface SOSQueryOptions {

@@ -51,11 +51,15 @@ export interface AdminStat {
 }
 
 // ===== Anggota Keluarga (Modul 2 & 4) =====
+export type FamilyMemberRole = 'owner' | 'member';
+
 export interface FamilyMember {
   id: string;
   familyId?: string;
   /** ID akun CareFam yang tertaut & terverifikasi (null jika hanya profil biasa) */
   userId?: string | null;
+  /** Role akses grup: 'owner' (pemilik grup) atau 'member' (anggota). Terpisah dari relationship. */
+  memberRole?: FamilyMemberRole;
   name: string;
   birthDate: string;
   relationship: string;

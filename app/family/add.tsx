@@ -15,7 +15,11 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { addStoredFamilyMember } from '../../data/familyMembers';
-import { addFamilyMemberToDatabase } from '../../services/familyService';
+import {
+  addFamilyMemberToDatabase,
+  extractSupabaseErrorMessage,
+  validateBirthDateString,
+} from '../../services/familyService';
 import { familyColors, styles } from '../../styles/family.styles';
 import {
   triggerErrorHaptic,
@@ -76,11 +80,19 @@ export default function AddFamilyMemberScreen() {
       return;
     }
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate.trim())) {
+    const birthValidation = validateBirthDateString(birthDate);
+    if (!birthValidation.valid) {
       void triggerWarningHaptic();
       setErrorMessage(
-        'Format tanggal lahir harus YYYY-MM-DD (contoh: 1990-05-14).'
+        birthValidation.error ||
+          'Format tanggal lahir harus YYYY-MM-DD (contoh: 1990-05-14).'
       );
+      return;
+    }
+
+    if (emergencyContact.trim().length > 25) {
+      void triggerWarningHaptic();
+      setErrorMessage('Nomor kontak darurat maksimal 25 karakter.');
       return;
     }
 
@@ -114,9 +126,10 @@ export default function AddFamilyMemberScreen() {
     } catch (err: unknown) {
       void triggerErrorHaptic();
       setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : 'Gagal menyimpan anggota keluarga ke database.'
+        extractSupabaseErrorMessage(
+          err,
+          'Gagal menyimpan anggota keluarga ke database.'
+        )
       );
     } finally {
       setIsSubmitting(false);

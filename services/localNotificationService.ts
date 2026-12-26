@@ -21,7 +21,63 @@ import {
   parseTimeHHMM,
 } from './healthReminderService';
 
+export const EMERGENCY_SOS_CHANNEL_ID = 'carefam-push-alerts';
 export const LOCAL_REMINDER_CHANNEL_ID = 'carefam-reminders';
+export const CHECKUP_SCHEDULE_CHANNEL_ID = 'carefam-checkups';
+export const HEALTH_EDUCATION_CHANNEL_ID = 'carefam-education';
+
+export type CareFamNotificationCategory =
+  | 'emergency_sos'
+  | 'health_reminder'
+  | 'checkup_schedule'
+  | 'health_education';
+
+const CAREFAM_CHANNEL_DEFINITIONS: ReadonlyArray<{
+  id: string;
+  name: string;
+  importance: Notifications.AndroidImportance;
+  lightColor: string;
+  vibrationPattern?: number[];
+}> = [
+  {
+    id: EMERGENCY_SOS_CHANNEL_ID,
+    name: 'Emergency SOS CareFam',
+    importance: Notifications.AndroidImportance.MAX,
+    lightColor: '#DC2626',
+    vibrationPattern: [0, 300, 180, 300, 180, 300],
+  },
+  {
+    id: LOCAL_REMINDER_CHANNEL_ID,
+    name: 'Pengingat Kesehatan CareFam',
+    importance: Notifications.AndroidImportance.HIGH,
+    lightColor: '#3878B8',
+    vibrationPattern: [0, 200, 120, 200],
+  },
+  {
+    id: CHECKUP_SCHEDULE_CHANNEL_ID,
+    name: 'Jadwal Kontrol CareFam',
+    importance: Notifications.AndroidImportance.HIGH,
+    lightColor: '#3878B8',
+    vibrationPattern: [0, 220, 140, 220],
+  },
+  {
+    id: HEALTH_EDUCATION_CHANNEL_ID,
+    name: 'Edukasi Kesehatan CareFam',
+    importance: Notifications.AndroidImportance.DEFAULT,
+    lightColor: '#3878B8',
+  },
+];
+
+export function resolveReminderChannelId(category?: string): string {
+  if (
+    category === 'pemeriksaan_kesehatan' ||
+    category === 'kontrol_rumah_sakit' ||
+    category === 'family_checkup'
+  ) {
+    return CHECKUP_SCHEDULE_CHANNEL_ID;
+  }
+  return LOCAL_REMINDER_CHANNEL_ID;
+}
 
 const PERSONAL_REMINDER_PREFIX = 'carefam-personal-';
 const SMART_MORNING_PREFIX = 'carefam-smart-morning-';
@@ -150,40 +206,49 @@ async function getVerifiedLocalChannelAsync(): Promise<Notifications.Notificatio
 }
 
 /**
- * Menyiapkan dan memverifikasi Android Notification Channel `carefam-reminders`.
+ * Menyiapkan seluruh Android Notification Channel resmi CareFam sesuai kategori:
+ * 1. Emergency SOS (prioritas tertinggi / MAX)
+ * 2. Pengingat Kesehatan (prioritas tinggi / HIGH)
+ * 3. Jadwal Kontrol (prioritas tinggi / HIGH)
+ * 4. Edukasi Kesehatan (prioritas normal / DEFAULT)
+ */
+export async function ensureAllCareFamNotificationChannelsAsync(): Promise<void> {
+  if (Platform.OS !== 'android') {
+    return;
+  }
+
+  for (const def of CAREFAM_CHANNEL_DEFINITIONS) {
+    try {
+      await Notifications.setNotificationChannelAsync(def.id, {
+        name: def.name,
+        importance: def.importance,
+        enableVibrate: Boolean(def.vibrationPattern),
+        vibrationPattern: def.vibrationPattern,
+        showBadge: true,
+        lightColor: def.lightColor,
+      });
+    } catch {
+      try {
+        await Notifications.setNotificationChannelAsync(def.id, {
+          name: def.name,
+          importance: def.importance,
+        });
+      } catch {
+        // Lanjutkan ke channel berikutnya bila satu channel gagal
+      }
+    }
+  }
+}
+
+/**
+ * Menyiapkan dan memverifikasi Android Notification Channel lokal CareFam.
  */
 export async function ensureLocalNotificationChannelAsync(): Promise<boolean> {
   if (Platform.OS !== 'android') {
     return false;
   }
 
-  const existing = await getVerifiedLocalChannelAsync();
-  if (existing) {
-    return existing.importance !== Notifications.AndroidImportance.NONE;
-  }
-
-  try {
-    await Notifications.setNotificationChannelAsync(LOCAL_REMINDER_CHANNEL_ID, {
-      name: 'Pengingat Kesehatan CareFam',
-      importance: Notifications.AndroidImportance.MAX,
-      vibrationPattern: [0, 200, 120, 200],
-      enableVibrate: true,
-      showBadge: true,
-      lightColor: '#3878B8',
-    });
-  } catch {
-    try {
-      await Notifications.setNotificationChannelAsync(
-        LOCAL_REMINDER_CHANNEL_ID,
-        {
-          name: 'Pengingat Kesehatan CareFam',
-          importance: Notifications.AndroidImportance.MAX,
-        }
-      );
-    } catch {
-      return false;
-    }
-  }
+  await ensureAllCareFamNotificationChannelsAsync();
 
   const verified = await getVerifiedLocalChannelAsync();
   return Boolean(
@@ -701,10 +766,15 @@ export async function syncPersonalReminderNotificationAsync(
   }
 
   const isChannelReady = await ensureLocalNotificationChannelAsync();
+  const targetChannelId = resolveReminderChannelId(item.category);
+  const isCheckupCategory = targetChannelId === CHECKUP_SCHEDULE_CHANNEL_ID;
   const channelField =
     Platform.OS === 'android' && isChannelReady
-      ? { channelId: LOCAL_REMINDER_CHANNEL_ID }
+      ? { channelId: targetChannelId }
       : {};
+  const notifTitle = isCheckupCategory
+    ? `Jadwal Kontrol: ${item.title}`
+    : item.title;
 
   let scheduledCount = 0;
 
@@ -734,9 +804,11 @@ export async function syncPersonalReminderNotificationAsync(
       await Notifications.scheduleNotificationAsync({
         identifier,
         content: {
-          title: item.title,
+          title: notifTitle,
           body: spec.body,
           sound: true,
+          priority: Notifications.AndroidNotificationPriority.HIGH,
+          interruptionLevel: 'active',
           data: payload,
         },
         trigger,
@@ -761,9 +833,11 @@ export async function syncPersonalReminderNotificationAsync(
       await Notifications.scheduleNotificationAsync({
         identifier,
         content: {
-          title: item.title,
+          title: notifTitle,
           body: spec.body,
           sound: true,
+          priority: Notifications.AndroidNotificationPriority.HIGH,
+          interruptionLevel: 'active',
           data: payload,
         },
         trigger,
@@ -781,9 +855,11 @@ export async function syncPersonalReminderNotificationAsync(
       await Notifications.scheduleNotificationAsync({
         identifier,
         content: {
-          title: item.title,
+          title: notifTitle,
           body: spec.body,
           sound: true,
+          priority: Notifications.AndroidNotificationPriority.HIGH,
+          interruptionLevel: 'active',
           data: payload,
         },
         trigger,
@@ -1001,9 +1077,11 @@ export async function syncSmartDailyRemindersAsync(params: {
     await Notifications.scheduleNotificationAsync({
       identifier: weeklyId,
       content: {
-        title: `Ringkasan mingguan untuk ${firstName}`,
-        body: 'Waktunya meninjau kondisi kesehatan keluarga Anda selama satu minggu.',
+        title: `Ringkasan Mingguan CareFam`,
+        body: `Halo ${firstName}, tinjau perkembangan jadwal kesehatan keluarga minggu ini.`,
         sound: true,
+        priority: Notifications.AndroidNotificationPriority.DEFAULT,
+        interruptionLevel: 'passive',
         data: payload,
       },
       trigger: {
@@ -1017,6 +1095,41 @@ export async function syncSmartDailyRemindersAsync(params: {
   }
 
   return { granted: true };
+}
+
+/**
+ * Mengirim notifikasi lokal kategori Edukasi Kesehatan dengan prioritas normal (DEFAULT / passive).
+ */
+export async function sendHealthEducationNotificationAsync(params: {
+  title: string;
+  body: string;
+  articleId?: string;
+}): Promise<string | null> {
+  if (Platform.OS === 'web') return null;
+
+  const perm = await getNotificationPermissionStateAsync();
+  if (!perm.granted) return null;
+
+  await ensureAllCareFamNotificationChannelsAsync();
+
+  return Notifications.scheduleNotificationAsync({
+    content: {
+      title: params.title.trim() || 'Edukasi Kesehatan CareFam',
+      body: params.body.trim() || 'Artikel kesehatan keluarga baru tersedia di CareFam.',
+      sound: false,
+      priority: Notifications.AndroidNotificationPriority.DEFAULT,
+      interruptionLevel: 'passive',
+      data: {
+        type: 'education_update',
+        screen: 'education',
+        ...(params.articleId ? { articleId: params.articleId } : {}),
+      },
+    },
+    trigger:
+      Platform.OS === 'android'
+        ? { channelId: HEALTH_EDUCATION_CHANNEL_ID }
+        : null,
+  });
 }
 
 // =============================================================================

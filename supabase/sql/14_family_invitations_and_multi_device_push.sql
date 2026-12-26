@@ -5,6 +5,33 @@
 -- =============================================================================
 
 -- =============================================================================
+-- BAGIAN 0: IZINKAN birth_date NULL UNTUK ANGGOTA AKUN TERHUBUNG (TANPA HARDCODE)
+-- =============================================================================
+
+ALTER TABLE public.family_members
+    ALTER COLUMN birth_date DROP NOT NULL;
+
+ALTER TABLE public.family_members
+    DROP CONSTRAINT IF EXISTS chk_family_members_birth_date_past;
+ALTER TABLE public.family_members
+    ADD CONSTRAINT chk_family_members_birth_date_past
+    CHECK (birth_date IS NULL OR birth_date >= '1900-01-01');
+
+CREATE OR REPLACE FUNCTION public.validate_family_member_birth_date()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF NEW.birth_date IS NOT NULL AND NEW.birth_date > CURRENT_DATE THEN
+        RAISE EXCEPTION 'Pelanggaran Validasi: birth_date (%) tidak boleh berada di masa depan.', NEW.birth_date;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- =============================================================================
 -- BAGIAN 1: TABEL & RPC UNDANGAN BERGABUNG GRUP KELUARGA
 -- =============================================================================
 
@@ -286,6 +313,19 @@ BEGIN
         RAISE EXCEPTION 'Undangan keluarga tidak ditemukan atau sudah tidak berlaku.';
     END IF;
 
+    -- Validasi otorisasi ketat: undangan hanya boleh diproses oleh email/akun yang diundang
+    IF v_inv.invited_by = v_uid THEN
+        RAISE EXCEPTION 'Anda tidak dapat menerima undangan yang Anda buat sendiri.';
+    END IF;
+
+    IF v_inv.invited_user_id IS NOT NULL AND v_inv.invited_user_id <> v_uid THEN
+        RAISE EXCEPTION 'Undangan ini ditujukan untuk akun CareFam lain.';
+    END IF;
+
+    IF v_email IS NULL OR lower(v_inv.invited_email) <> v_email THEN
+        RAISE EXCEPTION 'Undangan ini hanya dapat digunakan oleh alamat email yang diundang (%).', v_inv.invited_email;
+    END IF;
+
     IF NOT p_accept THEN
         UPDATE public.family_invitations
         SET status = 'declined',
@@ -328,7 +368,7 @@ BEGIN
             v_inv.family_id,
             v_uid,
             COALESCE(v_profile_name, 'Anggota Keluarga'),
-            CURRENT_DATE - INTERVAL '25 years',
+            NULL,
             COALESCE(v_inv.relationship, 'Keluarga'),
             v_profile_phone
         );

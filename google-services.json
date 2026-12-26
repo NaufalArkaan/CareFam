@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "158066614233",
+    "project_id": "carefam-d2dfd",
+    "storage_bucket": "carefam-d2dfd.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:158066614233:android:f860896e043273588443c8",
+        "android_client_info": {
+          "package_name": "com.roby7.carefam"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAga62kHu_LpJf0cO6j7J3NZtPg36c6YAg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

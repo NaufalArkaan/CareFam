@@ -14,7 +14,7 @@ export const splashStyles = StyleSheet.create({
     bottom: 0,
     width: '100%',
     height: '100%',
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#E5F0FC',
     zIndex: 9999,
   },
   gradientContainer: {
@@ -27,10 +27,10 @@ export const splashStyles = StyleSheet.create({
   // ===== Pusat Cahaya Putih Bersih (Luminous White Center Glow) =====
   centerWhiteGlow: {
     position: 'absolute',
-    width: width * 1.05,
-    height: width * 1.05,
-    borderRadius: (width * 1.05) / 2,
-    backgroundColor: 'rgba(255, 255, 255, 0.98)',
+    width: width * 0.95,
+    height: width * 0.95,
+    borderRadius: (width * 0.95) / 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.52)',
     zIndex: 1,
   },
 
@@ -128,10 +128,10 @@ export const splashStyles = StyleSheet.create({
     marginTop: 18,
   },
   brandName: {
-    fontSize: 38,
+    fontSize: 32,
     fontWeight: '800',
-    color: '#172554', // Navy Blue tegas berjarak kontras tinggi terhadap latar putih
-    letterSpacing: -0.6,
+    color: '#0B2039',
+    letterSpacing: -0.5,
   },
   tagline: {
     fontSize: 15.5,

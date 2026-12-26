@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Location from 'expo-location';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -25,12 +25,18 @@ import {
   getPermissionStatusLabel,
   useCurrentLocation,
 } from '../hooks/useCurrentLocation';
+import { supabase } from '../lib/supabase';
 import { getFamilyMembers } from '../services/familyService';
 import { getHospitals } from '../services/hospitalService';
 import {
   getLinkedFamilyMemberContacts,
   LinkedFamilyContact,
 } from '../services/profileService';
+import {
+  CurrentDevicePushReadiness,
+  getCurrentDevicePushReadinessAsync,
+  registerForPushNotificationsAsync,
+} from '../services/pushNotificationService';
 import {
   DEFAULT_SYSTEM_SETTINGS,
   getSystemSettings,
@@ -39,10 +45,14 @@ import {
 } from '../services/systemSettingsService';
 import {
   acknowledgeFamilySOS,
+  checkSosPushReceipts,
   clearOwnCompletedSOSHistory,
   createUserSOSEvent,
   DEFAULT_USER_SOS_SETTINGS,
   endOwnSOSEvent,
+  getFamilyReadinessLabel,
+  getSosModeLabel,
+  getSOSRequestById,
   getSOSSimulationStatusLabel,
   getUserSOSSimulations,
   getVerifiedFamilySosRecipientStatuses,
@@ -59,6 +69,7 @@ import type {
   FamilySosRecipientStatus,
   Hospital,
   SOSEmergencyType,
+  SOSMode,
   SOSRequest,
   SOSStatus,
   UserSosSettings,
@@ -123,6 +134,8 @@ export default function UserEmergencySOSScreen() {
   const insets = useSafeAreaInsets();
   const { user } = useAuth();
   const activeUserId = user?.id ?? '';
+  const { sosId: deepLinkSosId } = useLocalSearchParams<{ sosId?: string }>();
+  const handledDeepLinkSosIdRef = useRef<string | null>(null);
 
   // Foreground-only GPS via existing hook (tidak pernah meminta background location)
   const {
@@ -149,6 +162,11 @@ export default function UserEmergencySOSScreen() {
     DEFAULT_SYSTEM_SETTINGS
   );
   const [historyRecords, setHistoryRecords] = useState<SOSRequest[]>([]);
+  const [deviceReadiness, setDeviceReadiness] =
+    useState<CurrentDevicePushReadiness | null>(null);
+  const [isRegisteringDevice, setIsRegisteringDevice] =
+    useState<boolean>(false);
+  const [isCheckingReceipts, setIsCheckingReceipts] = useState<boolean>(false);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -240,6 +258,7 @@ export default function UserEmergencySOSScreen() {
           savedSettings,
           linkedMap,
           sysSettingsRes,
+          currentDeviceStatus,
         ] = await Promise.all([
           getFamilyMembers(),
           getHospitals({ page: 1, pageSize: 40 }),
@@ -251,9 +270,11 @@ export default function UserEmergencySOSScreen() {
             ? getLinkedFamilyMemberContacts()
             : Promise.resolve({} as Record<string, LinkedFamilyContact>),
           getSystemSettings({ forceRefresh: refresh }),
+          getCurrentDevicePushReadinessAsync(),
         ]);
 
         setSystemSettings(sysSettingsRes.settings);
+        setDeviceReadiness(currentDeviceStatus);
 
         setFamilyMembers(members);
         setLinkedContacts(linkedMap);
@@ -262,20 +283,34 @@ export default function UserEmergencySOSScreen() {
         );
         setHospitals(activeHospitals);
         setHistoryRecords(historyRes.records);
+        setDetailRecord((prev) =>
+          prev
+            ? (historyRes.records.find((r) => r.id === prev.id) ?? prev)
+            : null
+        );
 
         const statuses = activeUserId
           ? await getVerifiedFamilySosRecipientStatuses(members, activeUserId)
           : {};
         setRecipientStatuses(statuses);
 
+        // Kecualikan baris profil akun pengguna sendiri agar tidak memilih diri sendiri sebagai kontak darurat / penerima push
+        const selectableMembers = members.filter(
+          (m) => !m.userId || m.userId !== activeUserId
+        );
+
         let resolvedPrimaryId = savedSettings.primaryContactMemberId;
         if (
           !resolvedPrimaryId ||
-          !members.some((m) => m.id === resolvedPrimaryId)
+          !selectableMembers.some((m) => m.id === resolvedPrimaryId)
         ) {
           const firstWithPhone =
-            members.find((m) => Boolean(m.emergencyContact?.trim())) ??
-            members[0] ??
+            selectableMembers.find(
+              (m) =>
+                Boolean(linkedMap[m.id]?.profilePhoneNumber) ||
+                Boolean(m.emergencyContact?.trim())
+            ) ??
+            selectableMembers[0] ??
             null;
           resolvedPrimaryId = firstWithPhone ? firstWithPhone.id : null;
         }
@@ -289,21 +324,36 @@ export default function UserEmergencySOSScreen() {
         }
 
         const validSavedRecipients = savedSettings.recipientMemberIds.filter(
-          (id) => members.some((m) => m.id === id)
+          (id) => selectableMembers.some((m) => m.id === id)
         );
-        const defaultEligibleRecipients = members
-          .filter((m) => statuses[m.id]?.isEligibleForPush)
+        // Secara default, pilih seluruh anggota keluarga terhubung yang telah menyetujui penerimaan notifikasi SOS
+        const defaultConsentedLinkedIds = selectableMembers
+          .filter(
+            (m) =>
+              statuses[m.id]?.hasVerifiedAccount && statuses[m.id]?.hasConsent
+          )
           .map((m) => m.id);
 
-        setSosSettings({
+        const resolvedRecipients =
+          validSavedRecipients.length > 0
+            ? validSavedRecipients
+            : defaultConsentedLinkedIds;
+
+        const nextMergedSettings: UserSosSettings = {
           ...savedSettings,
           primaryContactMemberId: resolvedPrimaryId,
-          recipientMemberIds:
-            validSavedRecipients.length > 0
-              ? validSavedRecipients
-              : defaultEligibleRecipients,
+          recipientMemberIds: resolvedRecipients,
           selectedHospitalId: resolvedHospitalId,
-        });
+        };
+        setSosSettings(nextMergedSettings);
+
+        if (
+          activeUserId &&
+          validSavedRecipients.length === 0 &&
+          defaultConsentedLinkedIds.length > 0
+        ) {
+          void saveUserSosSettings(activeUserId, nextMergedSettings);
+        }
       } catch (err: unknown) {
         setFeedback({
           type: 'error',
@@ -320,17 +370,40 @@ export default function UserEmergencySOSScreen() {
     [activeUserId]
   );
 
+  useFocusEffect(
+    useCallback(() => {
+      void loadAllData(false);
+    }, [loadAllData])
+  );
+
   useEffect(() => {
-    void loadAllData();
     const unsubSettings = subscribeSystemSettings((next) => {
       setSystemSettings(next);
     });
+
+    // Sinkronisasi real-time perubahan status SOS antar anggota keluarga (aktif / direspons / selesai / dibatalkan)
+    const channel = activeUserId
+      ? supabase
+          .channel(`carefam-sos-sync-${activeUserId.slice(0, 12)}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'sos_requests' },
+            () => {
+              void loadAllData(true);
+            }
+          )
+          .subscribe()
+      : null;
+
     return () => {
       unsubSettings();
+      if (channel) {
+        void supabase.removeChannel(channel);
+      }
       clearHoldTimer();
       cancelSosVibration();
     };
-  }, [loadAllData, clearHoldTimer]);
+  }, [activeUserId, loadAllData, clearHoldTimer]);
 
   const persistSettings = async (next: UserSosSettings) => {
     setSosSettings(next);
@@ -339,11 +412,42 @@ export default function UserEmergencySOSScreen() {
     }
   };
 
+  // Jika pengguna mengetuk notifikasi SOS dengan parameter sosId, langsung buka detail kejadian SOS tersebut
+  useEffect(() => {
+    const cleanSosId =
+      typeof deepLinkSosId === 'string' ? deepLinkSosId.trim() : '';
+    if (!cleanSosId || handledDeepLinkSosIdRef.current === cleanSosId) {
+      return;
+    }
+
+    const fromHistory = historyRecords.find((r) => r.id === cleanSosId);
+    if (fromHistory) {
+      handledDeepLinkSosIdRef.current = cleanSosId;
+      setDetailRecord(fromHistory);
+      return;
+    }
+
+    if (!isLoading) {
+      handledDeepLinkSosIdRef.current = cleanSosId;
+      void getSOSRequestById(cleanSosId).then((fetched) => {
+        if (fetched) {
+          setDetailRecord(fetched);
+        }
+      });
+    }
+  }, [deepLinkSosId, historyRecords, isLoading]);
+
+  const selectableFamilyMembers = useMemo(
+    () => familyMembers.filter((m) => !m.userId || m.userId !== activeUserId),
+    [familyMembers, activeUserId]
+  );
+
   const primaryMember = useMemo(
     () =>
-      familyMembers.find((m) => m.id === sosSettings.primaryContactMemberId) ??
-      null,
-    [familyMembers, sosSettings.primaryContactMemberId]
+      selectableFamilyMembers.find(
+        (m) => m.id === sosSettings.primaryContactMemberId
+      ) ?? null,
+    [selectableFamilyMembers, sosSettings.primaryContactMemberId]
   );
 
   const selectedHospital = useMemo(
@@ -352,13 +456,39 @@ export default function UserEmergencySOSScreen() {
     [hospitals, sosSettings.selectedHospitalId]
   );
 
-  const verifiedEligibleRecipients = useMemo(
+  const linkedFamilyMembers = useMemo(
     () =>
-      sosSettings.recipientMemberIds.filter(
-        (id) => recipientStatuses[id]?.isEligibleForPush
+      selectableFamilyMembers.filter(
+        (m) => recipientStatuses[m.id]?.hasVerifiedAccount
       ),
-    [sosSettings.recipientMemberIds, recipientStatuses]
+    [selectableFamilyMembers, recipientStatuses]
   );
+
+  const readyLinkedMembers = useMemo(
+    () =>
+      linkedFamilyMembers.filter(
+        (m) => recipientStatuses[m.id]?.readinessStatus === 'ready'
+      ),
+    [linkedFamilyMembers, recipientStatuses]
+  );
+
+  const familyNotificationStatusSummary = useMemo(() => {
+    if (linkedFamilyMembers.length === 0) {
+      return 'Hubungkan akun keluarga';
+    }
+    if (readyLinkedMembers.length > 0) {
+      return `Notifikasi siap (${readyLinkedMembers.length}/${linkedFamilyMembers.length})`;
+    }
+    const anyMissingPermission = linkedFamilyMembers.some(
+      (m) => recipientStatuses[m.id]?.readinessStatus === 'permission_missing'
+    );
+    const anyUnregistered = linkedFamilyMembers.some(
+      (m) => recipientStatuses[m.id]?.readinessStatus === 'device_unregistered'
+    );
+    if (anyUnregistered) return 'Perangkat belum terdaftar';
+    if (anyMissingPermission) return 'Izin notifikasi belum diberikan';
+    return 'Perangkat belum terdaftar';
+  }, [linkedFamilyMembers, readyLinkedMembers, recipientStatuses]);
 
   // Kejadian aktif/direspons dari riwayat Supabase (TIDAK pernah diselesaikan otomatis)
   const activeEvents = useMemo(
@@ -451,31 +581,80 @@ export default function UserEmergencySOSScreen() {
   };
 
   const getMemberEffectiveContact = useCallback(
-    (member: FamilyMember | null): { phone: string | null; source: 'emergency' | 'linked_profile' | 'none' } => {
+    (
+      member: FamilyMember | null
+    ): { phone: string | null; source: 'emergency' | 'linked_profile' | 'none' } => {
       if (!member) return { phone: null, source: 'none' };
-      if (member.emergencyContact?.trim()) {
-        return { phone: member.emergencyContact.trim(), source: 'emergency' };
-      }
+      // Untuk akun keluarga terhubung, prioritaskan nomor telepon terbaru dari profil akun CareFam-nya
       const linked = linkedContacts[member.id];
       if (linked?.profilePhoneNumber) {
         return { phone: linked.profilePhoneNumber, source: 'linked_profile' };
+      }
+      if (member.emergencyContact?.trim()) {
+        return { phone: member.emergencyContact.trim(), source: 'emergency' };
       }
       return { phone: null, source: 'none' };
     },
     [linkedContacts]
   );
 
-  // ===== DIALER KONTAK KELUARGA (HANYA NOMOR KELUARGA VALID & NON-TEST MODE) =====
-  const effectiveTestMode =
-    sosSettings.isTestMode || systemSettings.sosGlobalSimulationMode;
+  // ===== MODE SOS & DIALER KONTAK KELUARGA =====
+  // Dialer telepon HANYA diizinkan pada mode 'active' (TIDAK pernah pada 'simulation', 'family_test', maupun untuk rumah sakit)
+  const effectiveSosMode: SOSMode =
+    systemSettings.sosGlobalSimulationMode && sosSettings.sosMode === 'active'
+      ? 'family_test'
+      : sosSettings.sosMode;
+  const isDialerBlocked =
+    effectiveSosMode !== 'active' || systemSettings.sosGlobalSimulationMode;
+
+  const handleRegisterCurrentDevice = async () => {
+    if (isRegisteringDevice) return;
+    void triggerLightImpact();
+    setIsRegisteringDevice(true);
+    try {
+      const reg = await registerForPushNotificationsAsync({
+        forceRefresh: true,
+      });
+      await loadAllData(true);
+      setFeedback({
+        type: reg.status === 'registered' ? 'info' : 'error',
+        text: reg.message,
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mendaftarkan perangkat untuk notifikasi push.',
+      });
+    } finally {
+      setIsRegisteringDevice(false);
+    }
+  };
+
+  const handleCheckDetailReceipts = async (record: SOSRequest) => {
+    if (isCheckingReceipts) return;
+    setIsCheckingReceipts(true);
+    try {
+      const res = await checkSosPushReceipts(record.id);
+      await loadAllData(true);
+      setFeedback({
+        type: res.errorCount > 0 ? 'error' : 'info',
+        text: res.message,
+      });
+    } finally {
+      setIsCheckingReceipts(false);
+    }
+  };
 
   const handleCallPrimaryFamily = async () => {
-    if (effectiveTestMode) {
+    if (isDialerBlocked) {
       setFeedback({
         type: 'info',
         text: systemSettings.sosGlobalSimulationMode
           ? 'Mode Simulasi Global diaktifkan oleh Admin. Dialer keluarga dinonaktifkan.'
-          : 'Mode Pengujian aktif. Nonaktifkan di ikon pengaturan untuk membuka dialer keluarga.',
+          : `${getSosModeLabel(effectiveSosMode)} aktif. Dialer telepon dinonaktifkan pada mode ini.`,
       });
       return;
     }
@@ -563,12 +742,15 @@ export default function UserEmergencySOSScreen() {
         }
       }
 
+      // Sertakan SELURUH anggota keluarga terhubung dalam family_id yang sama (bukan hanya kontak utama)
+      const allLinkedIds = linkedFamilyMembers.map((m) => m.id);
+
       const result = await createUserSOSEvent({
         primaryContactName: primaryMember ? primaryMember.name : null,
         primaryContactRelation: primaryMember
           ? primaryMember.relationship
           : null,
-        recipientMemberIds: sosSettings.recipientMemberIds,
+        recipientMemberIds: allLinkedIds,
         selectedHospitalId: selectedHospital ? selectedHospital.id : null,
         selectedHospitalName: selectedHospital ? selectedHospital.name : null,
         emergencyType,
@@ -577,7 +759,8 @@ export default function UserEmergencySOSScreen() {
         longitude: resolvedLng,
         locationAccuracy: resolvedAcc,
         locationUsed: usedGps,
-        isTestMode: effectiveTestMode,
+        sosMode: effectiveSosMode,
+        isTestMode: effectiveSosMode !== 'active',
       });
 
       setIsConfirmVisible(false);
@@ -585,13 +768,16 @@ export default function UserEmergencySOSScreen() {
       void triggerSosSuccessHaptic();
       await loadAllData(true);
 
+      // Tampilkan hasil jujur yang memisahkan pencatatan database vs pengiriman push sebenarnya
+      const feedbackType: 'info' | 'error' =
+        result.pushAttempted && !result.pushSucceeded ? 'error' : 'info';
       setFeedback({
-        type: 'info',
+        type: feedbackType,
         text: `${result.storageMessage} ${result.pushStatusMessage}`,
       });
 
-      // Hanya tawarkan dialer ke kontak keluarga (TIDAK PERNAH ke rumah sakit & TIDAK saat Mode Pengujian)
-      if (!effectiveTestMode && primaryMember) {
+      // Hanya tawarkan dialer ke kontak keluarga pada mode 'active' (TIDAK pada simulation / family_test / rumah sakit)
+      if (effectiveSosMode === 'active' && !isDialerBlocked && primaryMember) {
         const effectivePhone = getMemberEffectiveContact(primaryMember).phone;
         const dialable = sanitizeDialableFamilyPhone(effectivePhone);
         if (dialable && Platform.OS !== 'web') {
@@ -892,25 +1078,30 @@ export default function UserEmergencySOSScreen() {
                 <View
                   style={[
                     styles.headerModeChip,
-                    !effectiveTestMode && styles.headerModeChipLive,
+                    effectiveSosMode === 'active' && styles.headerModeChipLive,
                   ]}
                 >
                   <Text
                     style={[
                       styles.headerModeChipText,
-                      !effectiveTestMode && styles.headerModeChipTextLive,
+                      effectiveSosMode === 'active' &&
+                        styles.headerModeChipTextLive,
                     ]}
                   >
-                    {systemSettings.sosGlobalSimulationMode
-                      ? 'Simulasi Global'
-                      : effectiveTestMode
-                        ? 'Mode Uji'
-                        : 'Siaga'}
+                    {effectiveSosMode === 'simulation'
+                      ? 'Simulasi SOS'
+                      : effectiveSosMode === 'family_test'
+                        ? 'Uji Notifikasi'
+                        : 'SOS Aktif'}
                   </Text>
                 </View>
               </View>
               <Text style={styles.headerSubtitle} numberOfLines={1}>
-                Keluarga terverifikasi • Rumah sakit simulasi
+                {effectiveSosMode === 'simulation'
+                  ? 'Hanya mencatat kejadian • Tanpa push'
+                  : effectiveSosMode === 'family_test'
+                    ? 'Push keluarga [SIMULASI] • Tanpa dialer & RS'
+                    : 'Notifikasi seluruh keluarga • RS simulasi'}
               </Text>
             </View>
 
@@ -1148,7 +1339,7 @@ export default function UserEmergencySOSScreen() {
                   }}
                   style={[
                     styles.quickCallBtn,
-                    (sosSettings.isTestMode || !hasValidFamilyDial) &&
+                    (isDialerBlocked || !hasValidFamilyDial) &&
                       styles.quickCallBtnDisabled,
                   ]}
                 >
@@ -1156,7 +1347,7 @@ export default function UserEmergencySOSScreen() {
                     name="call-outline"
                     size={15}
                     color={
-                      sosSettings.isTestMode || !hasValidFamilyDial
+                      isDialerBlocked || !hasValidFamilyDial
                         ? sosUserColors.muted
                         : '#FFFFFF'
                     }
@@ -1166,12 +1357,10 @@ export default function UserEmergencySOSScreen() {
 
               <Text style={styles.destCategoryLabel}>Keluarga</Text>
               <Text style={styles.destPrimaryTitle} numberOfLines={1}>
-                {primaryMember ? primaryMember.name : 'Pilih Kontak'}
+                {primaryMember ? primaryMember.name : 'Grup Keluarga'}
               </Text>
               <Text style={styles.destSubMeta} numberOfLines={1}>
-                {primaryMember
-                  ? `${primaryMember.relationship} • ${verifiedEligibleRecipients.length} push`
-                  : 'Ketuk untuk memilih'}
+                {familyNotificationStatusSummary}
               </Text>
             </View>
 
@@ -1325,65 +1514,153 @@ export default function UserEmergencySOSScreen() {
               </Pressable>
             </View>
 
-            <View style={styles.settingRowCard}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.pickerRowTitle}>Mode Pengujian</Text>
-                <Text style={styles.pickerRowSub}>
-                  Aman untuk uji coba: tidak membuka dialer telepon dan tidak
-                  mengirim notifikasi push nyata ke keluarga.
-                </Text>
-              </View>
-              <Switch
-                accessibilityLabel="Aktifkan Mode Pengujian SOS"
-                value={sosSettings.isTestMode}
-                onValueChange={(val) => {
-                  void triggerSelectionHaptic();
-                  void persistSettings({ ...sosSettings, isTestMode: val });
-                }}
-                trackColor={{ false: '#FCA5A5', true: '#93C5FD' }}
-                thumbColor={
-                  sosSettings.isTestMode
-                    ? sosUserColors.primary
-                    : sosUserColors.danger
-                }
-              />
-            </View>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <Text style={styles.fieldLabel}>Mode Emergency SOS</Text>
+              {(
+                [
+                  {
+                    key: 'simulation' as SOSMode,
+                    title: 'Simulasi SOS',
+                    desc: 'Hanya mencatat kejadian ke database tanpa mengirim push maupun panggilan.',
+                  },
+                  {
+                    key: 'family_test' as SOSMode,
+                    title: 'Uji Notifikasi Keluarga',
+                    desc: 'Mengirim push nyata berlabel [SIMULASI] ke anggota keluarga yang bersedia. Tanpa dialer & tanpa hubungi RS.',
+                  },
+                  {
+                    key: 'active' as SOSMode,
+                    title: 'SOS Aktif',
+                    desc: 'Mengirim notifikasi darurat ke seluruh anggota keluarga terdaftar. Rumah sakit tetap simulasi.',
+                  },
+                ] as const
+              ).map((option) => {
+                const selected = sosSettings.sosMode === option.key;
+                return (
+                  <Pressable
+                    key={option.key}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      void triggerSelectionHaptic();
+                      void persistSettings({
+                        ...sosSettings,
+                        sosMode: option.key,
+                        isTestMode: option.key !== 'active',
+                      });
+                    }}
+                    style={[
+                      styles.pickerRowCard,
+                      selected && styles.pickerRowCardActive,
+                    ]}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.pickerRowTitle}>{option.title}</Text>
+                      <Text style={styles.pickerRowSub}>{option.desc}</Text>
+                    </View>
+                    <Ionicons
+                      name={selected ? 'radio-button-on' : 'radio-button-off'}
+                      size={20}
+                      color={
+                        selected
+                          ? sosUserColors.primary
+                          : sosUserColors.muted
+                      }
+                    />
+                  </Pressable>
+                );
+              })}
 
-            <View style={styles.settingRowCard}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.pickerRowTitle}>
-                  Terima Notifikasi SOS Keluarga
-                </Text>
-                <Text style={styles.pickerRowSub}>
-                  Persetujuan eksplisit agar akun Anda dapat menerima push SOS
-                  dari anggota keluarga yang terverifikasi.
-                </Text>
+              <View style={[styles.settingRowCard, { marginTop: 4 }]}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.pickerRowTitle}>
+                    Terima Notifikasi SOS Keluarga
+                  </Text>
+                  <Text style={styles.pickerRowSub}>
+                    Izinkan perangkat Anda menerima notifikasi SOS dan pengujian
+                    dari anggota grup keluarga.
+                  </Text>
+                </View>
+                <Switch
+                  accessibilityLabel="Izinkan terima notifikasi SOS keluarga"
+                  value={sosSettings.sosNotificationsConsent}
+                  onValueChange={(val) => {
+                    void triggerSelectionHaptic();
+                    void persistSettings({
+                      ...sosSettings,
+                      sosNotificationsConsent: val,
+                    });
+                  }}
+                  trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
+                  thumbColor={
+                    sosSettings.sosNotificationsConsent
+                      ? sosUserColors.primary
+                      : '#F8FAFC'
+                  }
+                />
               </View>
-              <Switch
-                accessibilityLabel="Izinkan terima notifikasi SOS keluarga"
-                value={sosSettings.sosNotificationsConsent}
-                onValueChange={(val) => {
-                  void triggerSelectionHaptic();
-                  void persistSettings({
-                    ...sosSettings,
-                    sosNotificationsConsent: val,
-                  });
-                }}
-                trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
-                thumbColor={
-                  sosSettings.sosNotificationsConsent
-                    ? sosUserColors.primary
-                    : '#F8FAFC'
-                }
-              />
-            </View>
 
-            <Pressable
-              style={styles.navyPrimaryBtn}
-              onPress={() => setIsSettingsSheetVisible(false)}
-            >
-              <Text style={styles.navyPrimaryBtnText}>Tutup</Text>
-            </Pressable>
+              {/* Status Kesiapan Perangkat Ini untuk Menerima Push */}
+              <View style={styles.modalSummaryBox}>
+                <View style={styles.summaryLine}>
+                  <Text style={styles.summaryLineLabel}>Perangkat Ini</Text>
+                  <Text
+                    style={[
+                      styles.summaryLineValue,
+                      {
+                        color:
+                          deviceReadiness?.status === 'ready'
+                            ? sosUserColors.success
+                            : sosUserColors.warning,
+                      },
+                    ]}
+                  >
+                    {deviceReadiness?.label || 'Memeriksa perangkat...'}
+                  </Text>
+                </View>
+                {deviceReadiness?.detail ? (
+                  <Text style={styles.sectionSubtitle}>
+                    {deviceReadiness.detail}
+                  </Text>
+                ) : null}
+                {deviceReadiness?.canRegister ? (
+                  <Pressable
+                    disabled={isRegisteringDevice}
+                    onPress={() => {
+                      void handleRegisterCurrentDevice();
+                    }}
+                    style={[styles.softActionBtn, { marginTop: 4 }]}
+                  >
+                    {isRegisteringDevice ? (
+                      <ActivityIndicator
+                        size="small"
+                        color={sosUserColors.primary}
+                      />
+                    ) : (
+                      <>
+                        <Ionicons
+                          name="notifications-outline"
+                          size={16}
+                          color={sosUserColors.primary}
+                        />
+                        <Text style={styles.softActionBtnText}>
+                          {deviceReadiness.status === 'ready'
+                            ? 'Perbarui Registrasi Perangkat'
+                            : 'Daftarkan Perangkat'}
+                        </Text>
+                      </>
+                    )}
+                  </Pressable>
+                ) : null}
+              </View>
+
+              <Pressable
+                style={styles.navyPrimaryBtn}
+                onPress={() => setIsSettingsSheetVisible(false)}
+              >
+                <Text style={styles.navyPrimaryBtnText}>Tutup</Text>
+              </Pressable>
+            </ScrollView>
           </Pressable>
         </Pressable>
       </Modal>
@@ -1510,11 +1787,11 @@ export default function UserEmergencySOSScreen() {
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
-              {familyMembers.length === 0 ? (
+              {selectableFamilyMembers.length === 0 ? (
                 <View style={styles.emptyBox}>
                   <Text style={styles.emptyText}>
-                    Belum ada data anggota keluarga. Tambahkan kontak darurat di
-                    menu Keluarga.
+                    Belum ada anggota keluarga lain yang terhubung. Tambahkan
+                    atau undang anggota di menu Keluarga.
                   </Text>
                   <Pressable
                     style={[
@@ -1536,7 +1813,7 @@ export default function UserEmergencySOSScreen() {
                   <Text style={styles.fieldLabel}>
                     Kontak Darurat Utama (Untuk Dialer)
                   </Text>
-                  {familyMembers.map((member) => {
+                  {selectableFamilyMembers.map((member) => {
                     const isPrimary =
                       sosSettings.primaryContactMemberId === member.id;
                     const effective = getMemberEffectiveContact(member);
@@ -1585,61 +1862,69 @@ export default function UserEmergencySOSScreen() {
                   })}
 
                   <Text style={[styles.fieldLabel, { marginTop: 10 }]}>
-                    Penerima Push SOS (Akun CareFam Terverifikasi)
+                    Status Notifikasi Anggota Grup Keluarga
                   </Text>
                   <Text style={[styles.sectionSubtitle, { marginBottom: 8 }]}>
-                    Hanya anggota dengan akun tertaut, persetujuan aktif, dan
-                    token push yang dapat menerima push darurat.
+                    Saat SOS diaktifkan pada mode Uji Notifikasi Keluarga atau
+                    SOS Aktif, notifikasi otomatis dikirim ke seluruh anggota
+                    grup yang statusnya Notifikasi siap.
                   </Text>
 
-                  {familyMembers.map((member) => {
+                  {selectableFamilyMembers.map((member) => {
                     const status = recipientStatuses[member.id];
-                    const isSelected =
-                      sosSettings.recipientMemberIds.includes(member.id);
-                    const statusLabel = status?.isEligibleForPush
-                      ? 'Terverifikasi • Siap menerima push'
-                      : status?.hasVerifiedAccount
-                        ? status.hasConsent
-                          ? 'Akun tertaut • Token push belum aktif'
-                          : 'Akun tertaut • Menunggu persetujuan'
-                        : 'Belum tertaut ke akun CareFam';
+                    const readiness = status?.readinessStatus ?? 'no_account';
+                    const statusLabel =
+                      readiness === 'ready' && (status?.activeDeviceCount ?? 0) > 1
+                        ? `${getFamilyReadinessLabel(readiness)} (${status?.activeDeviceCount} perangkat)`
+                        : getFamilyReadinessLabel(readiness);
 
                     return (
-                      <Pressable
+                      <View
                         key={`push-${member.id}`}
-                        disabled={!status?.hasVerifiedAccount}
-                        onPress={() => {
-                          void triggerSelectionHaptic();
-                          toggleRecipientMember(member.id);
-                        }}
                         style={[
                           styles.pickerRowCard,
-                          isSelected && styles.pickerRowCardActive,
-                          !status?.hasVerifiedAccount && { opacity: 0.55 },
+                          readiness === 'ready' && styles.pickerRowCardActive,
+                          readiness === 'no_account' && { opacity: 0.65 },
                         ]}
                       >
                         <View style={{ flex: 1 }}>
                           <Text style={styles.pickerRowTitle}>
-                            {member.name}
+                            {member.name} ({member.relationship})
                           </Text>
-                          <Text style={styles.pickerRowSub}>{statusLabel}</Text>
+                          <Text
+                            style={[
+                              styles.pickerRowSub,
+                              readiness === 'ready' && {
+                                color: sosUserColors.success,
+                                fontWeight: '600',
+                              },
+                            ]}
+                          >
+                            {statusLabel}
+                          </Text>
                         </View>
                         <Ionicons
-                          name={isSelected ? 'checkbox' : 'square-outline'}
+                          name={
+                            readiness === 'ready'
+                              ? 'checkmark-circle'
+                              : readiness === 'no_account'
+                                ? 'person-outline'
+                                : 'alert-circle-outline'
+                          }
                           size={20}
                           color={
-                            status?.hasVerifiedAccount
-                              ? sosUserColors.primary
-                              : '#94A3B8'
+                            readiness === 'ready'
+                              ? sosUserColors.success
+                              : sosUserColors.muted
                           }
                         />
-                      </Pressable>
+                      </View>
                     );
                   })}
 
                   {primaryMember && hasValidFamilyDial ? (
                     <Pressable
-                      disabled={sosSettings.isTestMode}
+                      disabled={isDialerBlocked}
                       onPress={() => {
                         setIsFamilySheetVisible(false);
                         void handleCallPrimaryFamily();
@@ -1647,7 +1932,7 @@ export default function UserEmergencySOSScreen() {
                       style={[
                         styles.softActionBtn,
                         { marginTop: 6, marginBottom: 8 },
-                        sosSettings.isTestMode && { opacity: 0.55 },
+                        isDialerBlocked && { opacity: 0.55 },
                       ]}
                     >
                       <Ionicons
@@ -1656,8 +1941,8 @@ export default function UserEmergencySOSScreen() {
                         color={sosUserColors.primary}
                       />
                       <Text style={styles.softActionBtnText}>
-                        {sosSettings.isTestMode
-                          ? 'Dialer Nonaktif (Mode Pengujian)'
+                        {isDialerBlocked
+                          ? `Dialer Nonaktif (${getSosModeLabel(effectiveSosMode)})`
                           : `Hubungi ${primaryMember.name}`}
                       </Text>
                     </Pressable>
@@ -1988,7 +2273,11 @@ export default function UserEmergencySOSScreen() {
                           </Text>
 
                           <Text style={styles.historyMeta} numberOfLines={1}>
-                            {item.is_test_mode ? 'Mode Pengujian • ' : ''}
+                            {getSosModeLabel(
+                              item.sos_mode ??
+                                (item.is_test_mode ? 'simulation' : 'active')
+                            )}{' '}
+                            •{' '}
                             {hospitalLabel
                               ? `RS: ${hospitalLabel}`
                               : 'Tanpa tujuan RS'}
@@ -2126,9 +2415,10 @@ export default function UserEmergencySOSScreen() {
                 <View style={styles.summaryLine}>
                   <Text style={styles.summaryLineLabel}>Mode</Text>
                   <Text style={styles.summaryLineValue}>
-                    {ownActiveEvent.is_test_mode
-                      ? 'Mode Pengujian'
-                      : 'SOS Aktif'}
+                    {getSosModeLabel(
+                      ownActiveEvent.sos_mode ??
+                        (ownActiveEvent.is_test_mode ? 'simulation' : 'active')
+                    )}
                   </Text>
                 </View>
               </View>
@@ -2143,7 +2433,9 @@ export default function UserEmergencySOSScreen() {
                   Mengakhiri SOS menutup status aktif di aplikasi dan dashboard
                   admin, namun tidak menyatakan kondisi medis sudah aman secara
                   otomatis.
-                  {!ownActiveEvent.is_test_mode &&
+                  {(ownActiveEvent.sos_mode ??
+                    (ownActiveEvent.is_test_mode ? 'simulation' : 'active')) !==
+                    'simulation' &&
                   ((ownActiveEvent.notified_family_count ?? 0) > 0 ||
                     (ownActiveEvent.notified_user_ids?.length ?? 0) > 0)
                     ? ' Anggota keluarga yang sebelumnya menerima peringatan akan dikabari bahwa SOS telah diakhiri.'
@@ -2256,25 +2548,15 @@ export default function UserEmergencySOSScreen() {
                 <View style={styles.summaryLine}>
                   <Text style={styles.summaryLineLabel}>Mode</Text>
                   <Text style={styles.summaryLineValue}>
-                    {sosSettings.isTestMode
-                      ? 'Mode Pengujian (Aman)'
-                      : 'SOS Aktif (Keluarga)'}
+                    {getSosModeLabel(effectiveSosMode)}
                   </Text>
                 </View>
                 <View style={styles.summaryLine}>
-                  <Text style={styles.summaryLineLabel}>Kontak Dipilih</Text>
+                  <Text style={styles.summaryLineLabel}>Target Keluarga</Text>
                   <Text style={styles.summaryLineValue}>
-                    {primaryMember
-                      ? `${primaryMember.name} (${primaryMember.relationship})`
-                      : 'Belum dipilih'}
-                  </Text>
-                </View>
-                <View style={styles.summaryLine}>
-                  <Text style={styles.summaryLineLabel}>Push Keluarga</Text>
-                  <Text style={styles.summaryLineValue}>
-                    {sosSettings.isTestMode
-                      ? 'Nonaktif pada Mode Uji'
-                      : `${verifiedEligibleRecipients.length} akun terverifikasi`}
+                    {effectiveSosMode === 'simulation'
+                      ? 'Tidak mengirim push (Simulasi)'
+                      : `${linkedFamilyMembers.length} anggota • ${familyNotificationStatusSummary}`}
                   </Text>
                 </View>
                 <View style={styles.summaryLine}>
@@ -2362,9 +2644,11 @@ export default function UserEmergencySOSScreen() {
                       color="#FFFFFF"
                     />
                     <Text style={styles.confirmPrimaryBtnText}>
-                      {sosSettings.isTestMode
-                        ? 'Jalankan Mode Pengujian SOS'
-                        : 'Konfirmasi & Aktifkan SOS'}
+                      {effectiveSosMode === 'simulation'
+                        ? 'Jalankan Simulasi SOS'
+                        : effectiveSosMode === 'family_test'
+                          ? 'Kirim Uji Notifikasi SOS'
+                          : 'Konfirmasi & Aktifkan SOS'}
                     </Text>
                   </>
                 )}
@@ -2446,6 +2730,27 @@ export default function UserEmergencySOSScreen() {
                         : detailRecord.location_address || 'Tidak dilampirkan'}
                     </Text>
                   </View>
+                  {typeof detailRecord.latitude === 'number' &&
+                  typeof detailRecord.longitude === 'number' ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Buka lokasi kejadian SOS di peta"
+                      onPress={() => {
+                        const url = `https://www.google.com/maps/search/?api=1&query=${detailRecord.latitude},${detailRecord.longitude}`;
+                        void Linking.openURL(url);
+                      }}
+                      style={[styles.softActionBtn, { marginTop: 4 }]}
+                    >
+                      <Ionicons
+                        name="map-outline"
+                        size={15}
+                        color={sosUserColors.primary}
+                      />
+                      <Text style={styles.softActionBtnText}>
+                        Lihat Lokasi di Peta
+                      </Text>
+                    </Pressable>
+                  ) : null}
                   <View style={styles.summaryLine}>
                     <Text style={styles.summaryLineLabel}>
                       RS Tujuan (SIMULASI)
@@ -2459,10 +2764,81 @@ export default function UserEmergencySOSScreen() {
                   <View style={styles.summaryLine}>
                     <Text style={styles.summaryLineLabel}>Status</Text>
                     <Text style={styles.summaryLineValue}>
-                      {getSOSSimulationStatusLabel(detailRecord.status)}
-                      {detailRecord.is_test_mode ? ' (Mode Pengujian)' : ''}
+                      {getSOSSimulationStatusLabel(detailRecord.status)} •{' '}
+                      {getSosModeLabel(
+                        detailRecord.sos_mode ??
+                          (detailRecord.is_test_mode ? 'simulation' : 'active')
+                      )}
                     </Text>
                   </View>
+                  {detailRecord.push_delivery_summary &&
+                  typeof detailRecord.push_delivery_summary
+                    .target_family_count === 'number' ? (
+                    <View style={styles.summaryLine}>
+                      <Text style={styles.summaryLineLabel}>
+                        Pengiriman Push
+                      </Text>
+                      <Text style={styles.summaryLineValue}>
+                        {detailRecord.push_delivery_summary.sent_device_count ??
+                          0}{' '}
+                        perangkat terkirim dari{' '}
+                        {detailRecord.push_delivery_summary
+                          .target_family_count ?? 0}{' '}
+                        anggota
+                        {typeof detailRecord.push_delivery_summary
+                          .receipt_ok_count === 'number'
+                          ? ` • ${detailRecord.push_delivery_summary.receipt_ok_count} receipt OK`
+                          : ''}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {Array.isArray(
+                    detailRecord.push_delivery_summary?.failure_reasons
+                  ) &&
+                  detailRecord.push_delivery_summary!.failure_reasons!.length >
+                    0 ? (
+                    <Text
+                      style={[
+                        styles.sectionSubtitle,
+                        { color: sosUserColors.warning, marginTop: 2 },
+                      ]}
+                    >
+                      Catatan pengiriman:{' '}
+                      {detailRecord.push_delivery_summary!.failure_reasons!.join(
+                        ' '
+                      )}
+                    </Text>
+                  ) : null}
+                  {Array.isArray(
+                    detailRecord.push_delivery_summary?.ticket_ids
+                  ) &&
+                  detailRecord.push_delivery_summary!.ticket_ids!.length > 0 ? (
+                    <Pressable
+                      disabled={isCheckingReceipts}
+                      onPress={() => {
+                        void handleCheckDetailReceipts(detailRecord);
+                      }}
+                      style={[styles.softActionBtn, { marginTop: 4 }]}
+                    >
+                      {isCheckingReceipts ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={sosUserColors.primary}
+                        />
+                      ) : (
+                        <>
+                          <Ionicons
+                            name="receipt-outline"
+                            size={15}
+                            color={sosUserColors.primary}
+                          />
+                          <Text style={styles.softActionBtnText}>
+                            Periksa Status Receipt Push
+                          </Text>
+                        </>
+                      )}
+                    </Pressable>
+                  ) : null}
                   {detailRecord.resolved_at ? (
                     <View style={styles.summaryLine}>
                       <Text style={styles.summaryLineLabel}>

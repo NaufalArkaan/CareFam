@@ -14,10 +14,16 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useAuth } from '../../context/AuthContext';
 import { updateStoredFamilyMember } from '../../data/familyMembers';
 import {
+  canEditFamilyMember,
+  extractSupabaseErrorMessage,
   getFamilyMemberDetail,
+  getMyFamilyGroups,
+  resolveEffectiveMemberRole,
   updateFamilyMember,
+  validateBirthDateString,
 } from '../../services/familyService';
 import { familyColors, styles } from '../../styles/family.styles';
 import {
@@ -50,6 +56,8 @@ const BLOOD_TYPES = ['A', 'B', 'AB', 'O'] as const;
 export default function EditFamilyMemberScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { user } = useAuth();
+  const activeUserId = user?.id ?? '';
   const params = useLocalSearchParams<{ id?: string }>();
   const memberId = params.id ? String(params.id).trim() : '';
 
@@ -60,11 +68,13 @@ export default function EditFamilyMemberScreen() {
   const [gender, setGender] = useState<string>('');
   const [bloodType, setBloodType] = useState<string>('');
   const [allergies, setAllergies] = useState<string>('');
+  const [accessRoleLabel, setAccessRoleLabel] = useState<string>('');
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [memberNotFound, setMemberNotFound] = useState<boolean>(false);
+  const [accessDenied, setAccessDenied] = useState<boolean>(false);
 
   useEffect(() => {
     let isMounted = true;
@@ -80,10 +90,27 @@ export default function EditFamilyMemberScreen() {
 
       setIsLoading(true);
       setErrorMessage('');
+      setAccessDenied(false);
 
       try {
-        const dbMember = await getFamilyMemberDetail(memberId);
+        const [dbMember, groups] = await Promise.all([
+          getFamilyMemberDetail(memberId),
+          getMyFamilyGroups(),
+        ]);
+
         if (dbMember && isMounted) {
+          const allowed = canEditFamilyMember(dbMember, activeUserId, groups);
+          setAccessDenied(!allowed);
+
+          const effectiveRole = resolveEffectiveMemberRole(dbMember, groups);
+          setAccessRoleLabel(
+            dbMember.userId
+              ? effectiveRole === 'owner'
+                ? 'Pemilik Grup'
+                : 'Anggota Grup'
+              : 'Profil Tanpa Akun'
+          );
+
           setName(dbMember.name);
           setBirthDate(dbMember.birthDate || '');
           setRelationship(dbMember.relationship);
@@ -106,7 +133,7 @@ export default function EditFamilyMemberScreen() {
     return () => {
       isMounted = false;
     };
-  }, [memberId]);
+  }, [memberId, activeUserId]);
 
   const handleCancel = () => {
     void triggerLightImpact();
@@ -118,17 +145,29 @@ export default function EditFamilyMemberScreen() {
   };
 
   const handleSubmit = async () => {
+    if (accessDenied) return;
+
     if (!name.trim() || !relationship.trim()) {
       void triggerWarningHaptic();
       setErrorMessage('Nama lengkap dan hubungan keluarga wajib diisi.');
       return;
     }
 
-    if (birthDate.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(birthDate.trim())) {
+    if (birthDate.trim()) {
+      const birthValidation = validateBirthDateString(birthDate);
+      if (!birthValidation.valid) {
+        void triggerWarningHaptic();
+        setErrorMessage(
+          birthValidation.error ||
+            'Format tanggal lahir harus YYYY-MM-DD (contoh: 1991-02-28).'
+        );
+        return;
+      }
+    }
+
+    if (emergencyContact.trim().length > 25) {
       void triggerWarningHaptic();
-      setErrorMessage(
-        'Format tanggal lahir harus YYYY-MM-DD (contoh: 1991-02-28).'
-      );
+      setErrorMessage('Nomor kontak darurat maksimal 25 karakter.');
       return;
     }
 
@@ -138,12 +177,12 @@ export default function EditFamilyMemberScreen() {
     try {
       const updated = await updateFamilyMember(memberId, {
         name: name.trim(),
-        birthDate: birthDate.trim() || undefined,
+        birthDate: birthDate.trim(),
         relationship: relationship.trim(),
-        emergencyContact: emergencyContact.trim() || undefined,
-        gender: gender || undefined,
-        bloodType: bloodType || undefined,
-        allergies: allergies.trim() || undefined,
+        emergencyContact: emergencyContact.trim(),
+        gender: gender.trim(),
+        bloodType: bloodType.trim(),
+        allergies: allergies.trim(),
       });
 
       updateStoredFamilyMember(updated);
@@ -159,9 +198,10 @@ export default function EditFamilyMemberScreen() {
     } catch (err: unknown) {
       void triggerErrorHaptic();
       setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : 'Gagal memperbarui profil anggota keluarga.'
+        extractSupabaseErrorMessage(
+          err,
+          'Gagal memperbarui profil anggota keluarga.'
+        )
       );
     } finally {
       setIsSubmitting(false);
@@ -206,7 +246,9 @@ export default function EditFamilyMemberScreen() {
               <View style={styles.headerTitleWrap}>
                 <Text style={styles.headerTitle}>Edit Profil</Text>
                 <Text style={styles.headerSubtitle} numberOfLines={1}>
-                  {name ? name : 'Perbarui data anggota keluarga'}
+                  {name
+                    ? `${name}${accessRoleLabel ? ` • ${accessRoleLabel}` : ''}`
+                    : 'Perbarui data anggota keluarga'}
                 </Text>
               </View>
             </View>
@@ -240,6 +282,24 @@ export default function EditFamilyMemberScreen() {
             <Text style={styles.stateDesc}>
               Data anggota keluarga yang ingin diubah tidak ditemukan di
               database.
+            </Text>
+            <Pressable style={styles.primaryCtaBtn} onPress={handleCancel}>
+              <Text style={styles.primaryCtaText}>Kembali ke Keluarga</Text>
+            </Pressable>
+          </View>
+        ) : accessDenied ? (
+          <View style={styles.stateCard}>
+            <View style={styles.stateIconWrap}>
+              <Ionicons
+                name="lock-closed-outline"
+                size={24}
+                color={familyColors.secondary}
+              />
+            </View>
+            <Text style={styles.stateTitle}>Tidak Memiliki Izin Edit</Text>
+            <Text style={styles.stateDesc}>
+              Anda hanya dapat mengubah profil dan hubungan keluarga milik Anda
+              sendiri. Profil anggota lain hanya dapat diubah oleh pemilik grup.
             </Text>
             <Pressable style={styles.primaryCtaBtn} onPress={handleCancel}>
               <Text style={styles.primaryCtaText}>Kembali ke Keluarga</Text>

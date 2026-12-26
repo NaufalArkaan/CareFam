@@ -5,6 +5,7 @@ import * as Clipboard from 'expo-clipboard';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import * as Device from 'expo-device';
 import * as Notifications from 'expo-notifications';
+import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import appConfigJson from '../app.json';
 import { supabase } from '../lib/supabase';
@@ -17,7 +18,7 @@ import {
 export type { AllowedNotificationRoute } from './notificationRoutingService';
 
 export const PUSH_NOTIFICATION_CHANNEL_ID = 'carefam-push-alerts';
-export const PUSH_NOTIFICATION_CHANNEL_NAME = 'Pemberitahuan Push CareFam';
+export const PUSH_NOTIFICATION_CHANNEL_NAME = 'Emergency SOS CareFam';
 
 export type SupportedPushPlatform = 'android' | 'ios' | 'web' | 'other';
 export type PushRuntimeEnvironment =
@@ -137,8 +138,54 @@ let cachedRegistration: {
   token: string;
   projectId: string;
   registeredAt: string;
+  userId?: string;
 } | null = null;
 let inFlightRegistrationPromise: Promise<PushRegistrationResult> | null = null;
+
+const DEVICE_INSTALL_ID_KEY = 'carefam_push_device_install_id_v1';
+const LAST_SYNCED_TOKEN_KEY = 'carefam_last_synced_expo_token_v1';
+
+async function readPushLocalKeyAsync(key: string): Promise<string | null> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof window === 'undefined' || !window.localStorage) return null;
+      return window.localStorage.getItem(key);
+    }
+    return await SecureStore.getItemAsync(key);
+  } catch {
+    return null;
+  }
+}
+
+async function writePushLocalKeyAsync(key: string, value: string): Promise<void> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(key, value);
+      }
+      return;
+    }
+    await SecureStore.setItemAsync(key, value);
+  } catch {
+    // Abaikan kegagalan penyimpanan lokal
+  }
+}
+
+async function getStableDeviceIdAsync(platform: SupportedPushPlatform): Promise<string> {
+  const existing = await readPushLocalKeyAsync(DEVICE_INSTALL_ID_KEY);
+  if (existing && existing.trim().length > 0) {
+    return existing.trim().slice(0, 100);
+  }
+
+  const slugModel = (Device.modelName || 'device')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '-')
+    .slice(0, 32);
+  const randomSuffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const created = `${platform}-${slugModel}-${randomSuffix}`.slice(0, 100);
+  await writePushLocalKeyAsync(DEVICE_INSTALL_ID_KEY, created);
+  return created;
+}
 
 let lastNotificationSummary: ReceivedNotificationSummary | null = null;
 const notificationSummarySubscribers = new Set<
@@ -181,27 +228,28 @@ function resolveReadableDeviceName(platform: SupportedPushPlatform): string {
 
 /**
  * Deteksi lingkungan runtime resmi SDK 58:
- * Expo Go (`isRunningInExpoGo()`), Development Build, Production Build, atau Web.
+ * Membedakan Expo Web, Expo Go, Development Build, dan Production Build.
  */
 export function detectPushRuntimeEnvironment(): PushRuntimeInfo {
   if (Platform.OS === 'web') {
     return {
       environment: 'web',
-      label: 'Web',
+      label: 'Expo Web',
       supportsRemotePush: false,
-      note: 'Web menggunakan Web Notification API browser; Expo Push Token tersedia di Android/iOS fisik.',
+      note: 'Expo Web tidak mendukung Expo Push Token. Gunakan Development Build pada perangkat fisik Android atau iOS.',
     };
   }
 
-  if (isRunningInExpoGo()) {
-    const isAndroid = Platform.OS === 'android';
+  const inExpoGo =
+    isRunningInExpoGo() ||
+    Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
+
+  if (inExpoGo) {
     return {
       environment: 'expo_go',
       label: 'Expo Go',
-      supportsRemotePush: !isAndroid,
-      note: isAndroid
-        ? 'Expo Go Android (SDK 53+) tidak mendukung push FCM. Gunakan Development Build.'
-        : 'Gunakan Development Build iOS untuk pengujian APNs penuh.',
+      supportsRemotePush: false,
+      note: 'Expo Go (SDK 53+) tidak mendukung remote push notification. Gunakan Development Build pada perangkat fisik Android/iOS.',
     };
   }
 
@@ -224,6 +272,18 @@ export function detectPushRuntimeEnvironment(): PushRuntimeInfo {
     supportsRemotePush: true,
     note: 'Siap untuk pendaftaran token dan pengujian FCM/APNs.',
   };
+}
+
+/**
+ * Mengembalikan TRUE hanya jika runtime (Development/Production Build) dan perangkat fisik
+ * benar-benar mendukung API remote push notification (`getExpoPushTokenAsync`, `addPushTokenListener`).
+ * Mengembalikan FALSE pada Expo Go, Expo Web, maupun emulator/simulator.
+ */
+export function isRemotePushSupportedInCurrentRuntime(): boolean {
+  if (Platform.OS === 'web') return false;
+  const runtime = detectPushRuntimeEnvironment();
+  if (!runtime.supportsRemotePush) return false;
+  return validatePushDevice().isSupported;
 }
 
 /**
@@ -365,8 +425,8 @@ export async function ensureAndroidPushChannelAsync(
       {
         name: PUSH_NOTIFICATION_CHANNEL_NAME,
         importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: [0, 250, 250, 250],
-        lightColor: '#3B82F6',
+        vibrationPattern: [0, 300, 180, 300, 180, 300],
+        lightColor: '#DC2626',
       }
     );
   } catch (primaryError: unknown) {
@@ -840,7 +900,7 @@ async function executePushRegistrationAsync(
 
   const projectId = projectResolution.projectId;
 
-  // 5. Deteksi keterbatasan Expo Go Android (SDK 53+)
+  // 5. Deteksi keterbatasan Expo Go / runtime tanpa dukungan remote push
   if (!runtime.supportsRemotePush) {
     return {
       status: 'unsupported_runtime',
@@ -855,18 +915,23 @@ async function executePushRegistrationAsync(
       canAskAgain: permission.canAskAgain,
       fromCache: false,
       registeredAt: null,
-      message:
-        'Expo Go Android (SDK 53+) tidak mendukung remote push FCM. Gunakan Development Build Android.',
+      message: runtime.note,
     };
   }
 
-  // 6. Cache sesi agar tidak memicu registrasi ganda
+  // 6. Cache sesi agar tidak memicu registrasi ganda untuk akun yang sama
+  const {
+    data: { user: activeUser },
+  } = await supabase.auth.getUser();
+  const activeUserId = activeUser?.id;
+
   if (
     !forceRefresh &&
     cachedRegistration !== null &&
-    cachedRegistration.projectId === projectId
+    cachedRegistration.projectId === projectId &&
+    (!activeUserId || cachedRegistration.userId === activeUserId)
   ) {
-    void syncDevicePushTokenToSupabase(cachedRegistration.token);
+    await syncDevicePushTokenToSupabase(cachedRegistration.token);
     return {
       status: 'registered',
       token: cachedRegistration.token,
@@ -910,8 +975,13 @@ async function executePushRegistrationAsync(
     }
 
     const registeredAt = new Date().toISOString();
-    cachedRegistration = { token: rawToken, projectId, registeredAt };
-    await syncDevicePushTokenToSupabase(rawToken);
+    cachedRegistration = {
+      token: rawToken,
+      projectId,
+      registeredAt,
+      userId: activeUserId,
+    };
+    const synced = await syncDevicePushTokenToSupabase(rawToken);
 
     return {
       status: 'registered',
@@ -926,7 +996,9 @@ async function executePushRegistrationAsync(
       canAskAgain: permission.canAskAgain,
       fromCache: false,
       registeredAt,
-      message: 'Perangkat berhasil terdaftar.',
+      message: synced
+        ? 'Perangkat berhasil terdaftar dan tersinkron ke akun Anda.'
+        : 'Token diperoleh, tetapi sinkronisasi ke server belum selesai. Coba ulangi saat online.',
     };
   } catch (error: unknown) {
     return {
@@ -1101,13 +1173,23 @@ export async function syncDevicePushTokenToSupabase(
 
     const platform = getNormalizedPlatform();
     const deviceName = resolveReadableDeviceName(platform).slice(0, 120);
-    const deviceId =
-      `${platform}-${Device.modelName || 'device'}`
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]/g, '-')
-        .slice(0, 100) || platform;
-    const nowIso = new Date().toISOString();
+    const deviceId = await getStableDeviceIdAsync(platform);
 
+    // Jalur utama: RPC atomik Migration 19 (mendukung multi-device, rotasi token, & pindah akun)
+    const { error: rpcErr } = await supabase.rpc('register_my_push_token', {
+      p_expo_push_token: trimmed,
+      p_device_id: deviceId,
+      p_device_name: deviceName,
+      p_platform: platform,
+    });
+
+    if (!rpcErr) {
+      await writePushLocalKeyAsync(LAST_SYNCED_TOKEN_KEY, trimmed);
+      return true;
+    }
+
+    // Fallback bila Migration 19 belum diterapkan di Supabase
+    const nowIso = new Date().toISOString();
     const { error: multiErr } = await supabase.from('user_push_tokens').upsert(
       {
         user_id: user.id,
@@ -1134,7 +1216,254 @@ export async function syncDevicePushTokenToSupabase(
         { onConflict: 'user_id' }
       );
 
-    return !multiErr || !prefErr;
+    if (!multiErr || !prefErr) {
+      await writePushLocalKeyAsync(LAST_SYNCED_TOKEN_KEY, trimmed);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Menonaktifkan token perangkat saat ini di Supabase ketika pengguna logout,
+ * tanpa menonaktifkan perangkat lain milik akun yang sama.
+ */
+export async function deactivateCurrentDevicePushTokenAsync(): Promise<void> {
+  const tokenToDeactivate =
+    cachedRegistration?.token ||
+    (await readPushLocalKeyAsync(LAST_SYNCED_TOKEN_KEY));
+  cachedRegistration = null;
+
+  if (Platform.OS === 'web') {
+    return;
+  }
+
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return;
+
+    const platform = getNormalizedPlatform();
+    const deviceId = await getStableDeviceIdAsync(platform);
+
+    const { error: rpcErr } = await supabase.rpc('deactivate_my_push_token', {
+      p_expo_push_token: tokenToDeactivate || null,
+      p_device_id: deviceId,
+    });
+
+    if (!rpcErr) {
+      return;
+    }
+
+    // Fallback langsung ke tabel jika Migration 19 belum dijalankan
+    const nowIso = new Date().toISOString();
+    if (tokenToDeactivate) {
+      await supabase
+        .from('user_push_tokens')
+        .update({
+          is_active: false,
+          last_error: 'user_logged_out',
+          updated_at: nowIso,
+        })
+        .eq('user_id', user.id)
+        .eq('expo_push_token', tokenToDeactivate);
+
+      await supabase
+        .from('user_notification_preferences')
+        .update({
+          expo_push_token: null,
+          updated_at: nowIso,
+        })
+        .eq('user_id', user.id)
+        .eq('expo_push_token', tokenToDeactivate);
+    }
+  } catch {
+    // Jangan blokir proses logout apabila jaringan sedang offline
+  }
+}
+
+/**
+ * Berlangganan pembaruan native push token (FCM/APNs rotation) agar token terbaru
+ * otomatis disinkronkan ke Supabase tanpa perlu registrasi manual ulang.
+ * HANYA aktif pada Development Build & Production Build di perangkat fisik
+ * (tidak pernah dipanggil pada Expo Go atau Expo Web).
+ */
+export function subscribeToPushTokenRefresh(
+  onSynced?: (token: string) => void
+): () => void {
+  if (!isRemotePushSupportedInCurrentRuntime()) {
+    return () => {};
+  }
+
+  try {
+    const subscription = Notifications.addPushTokenListener(() => {
+      void (async () => {
+        const ok = await syncExistingPushTokenIfGrantedAsync();
+        if (ok && cachedRegistration?.token && onSynced) {
+          onSynced(cachedRegistration.token);
+        }
+      })();
+    });
+
+    return () => {
+      subscription.remove();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export interface CurrentDevicePushReadiness {
+  status: 'ready' | 'permission_needed' | 'device_not_registered';
+  label: string;
+  detail: string;
+  canRegister: boolean;
+  runtimeLabel: string;
+}
+
+/**
+ * Mengevaluasi status kesiapan push notification pada perangkat pengguna yang sedang login
+ * menggunakan bahasa ramah pengguna (tanpa jargon teknis).
+ */
+export async function getCurrentDevicePushReadinessAsync(): Promise<CurrentDevicePushReadiness> {
+  const runtime = detectPushRuntimeEnvironment();
+  const device = validatePushDevice();
+
+  if (Platform.OS === 'web') {
+    return {
+      status: 'device_not_registered',
+      label: 'Perangkat belum terdaftar',
+      detail:
+        'Expo Web tidak mendukung push lintas perangkat. Gunakan Development Build pada Android atau iOS.',
+      canRegister: false,
+      runtimeLabel: runtime.label,
+    };
+  }
+
+  if (!runtime.supportsRemotePush) {
+    return {
+      status: 'device_not_registered',
+      label: 'Perangkat belum terdaftar',
+      detail:
+        'Expo Go tidak mendukung remote push notification (SDK 53+). Gunakan Development Build untuk menerima push SOS.',
+      canRegister: false,
+      runtimeLabel: runtime.label,
+    };
+  }
+
+  if (!device.isSupported) {
+    return {
+      status: 'device_not_registered',
+      label: 'Perangkat belum terdaftar',
+      detail: 'Gunakan perangkat fisik Android atau iOS untuk menerima push SOS.',
+      canRegister: false,
+      runtimeLabel: runtime.label,
+    };
+  }
+
+  const permission = await getPushPermissionSnapshotAsync();
+
+  if (!permission.granted) {
+    return {
+      status: 'permission_needed',
+      label: 'Izin notifikasi belum diberikan',
+      detail: 'Aktifkan izin notifikasi agar perangkat ini dapat menerima SOS.',
+      canRegister: true,
+      runtimeLabel: runtime.label,
+    };
+  }
+
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (user) {
+      const { data: activeRows } = await supabase
+        .from('user_push_tokens')
+        .select('id')
+        .eq('user_id', user.id)
+        .eq('is_active', true)
+        .limit(1);
+
+      if (activeRows && activeRows.length > 0) {
+        return {
+          status: 'ready',
+          label: 'Notifikasi siap',
+          detail: `Perangkat terdaftar di ${runtime.label}.`,
+          canRegister: true,
+          runtimeLabel: runtime.label,
+        };
+      }
+    }
+  } catch {
+    // Lanjut cek cache sesi
+  }
+
+  if (cachedRegistration?.token) {
+    return {
+      status: 'ready',
+      label: 'Notifikasi siap',
+      detail: `Perangkat terdaftar di ${runtime.label}.`,
+      canRegister: true,
+      runtimeLabel: runtime.label,
+    };
+  }
+
+  return {
+    status: 'device_not_registered',
+    label: 'Perangkat belum terdaftar',
+    detail: 'Ketuk Daftarkan Perangkat untuk mengaktifkan penerimaan push SOS.',
+    canRegister: true,
+    runtimeLabel: runtime.label,
+  };
+}
+
+/**
+ * Menyinkronkan ExponentPushToken perangkat saat ini secara diam-diam ke
+ * `public.user_push_tokens` (multi-perangkat per akun) HANYA jika izin notifikasi
+ * sudah diberikan sebelumnya dan lingkungan mendukung remote push (Development/Production Build).
+ * Tidak pernah memunculkan popup izin secara paksa.
+ */
+export async function syncExistingPushTokenIfGrantedAsync(): Promise<boolean> {
+  if (!isRemotePushSupportedInCurrentRuntime()) {
+    return false;
+  }
+
+  const permission = await getPushPermissionSnapshotAsync();
+  if (!permission.granted) {
+    return false;
+  }
+
+  const projectResolution = resolveExpoProjectId();
+  if (!projectResolution.isConfigured || !projectResolution.projectId) {
+    return false;
+  }
+
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return false;
+
+    if (Platform.OS === 'android') {
+      await ensureAndroidPushChannelAsync();
+    }
+    const tokenResponse = await Notifications.getExpoPushTokenAsync({
+      projectId: projectResolution.projectId,
+    });
+    const rawToken = tokenResponse.data?.trim();
+    if (!rawToken) return false;
+
+    cachedRegistration = {
+      token: rawToken,
+      projectId: projectResolution.projectId,
+      registeredAt: new Date().toISOString(),
+      userId: user.id,
+    };
+    return await syncDevicePushTokenToSupabase(rawToken);
   } catch {
     return false;
   }

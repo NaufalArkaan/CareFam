@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import { supabase } from "../lib/supabase";
 import { isRegistrationInProgress } from "../services/authService";
+import { deactivateCurrentDevicePushTokenAsync } from "../services/pushNotificationService";
 
 /**
  * Kontrak tipe untuk AuthContext.
@@ -137,6 +138,16 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
    * navigasi kembali ke dashboard, lalu membersihkan token di SecureStore dan Supabase.
    */
   const signOut = async () => {
+    // 0. Nonaktifkan token push perangkat ini sebelum sesi JWT dihapus (dibatasi timeout agar logout tidak tertahan)
+    try {
+      await Promise.race([
+        deactivateCurrentDevicePushTokenAsync(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+    } catch {
+      // Abaikan bila offline
+    }
+
     // 1. Bersihkan state lokal React secara instan
     setSession(null);
     setUser(null);

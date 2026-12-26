@@ -16,12 +16,18 @@ import { AuthProvider, useAuth } from "../context/AuthContext";
 import {
   clearUserScopedLocalNotificationsAsync,
   configureForegroundNotificationHandler,
+  ensureAllCareFamNotificationChannelsAsync,
 } from "../services/localNotificationService";
 import {
   extractNotificationResponseData,
   routeToNotificationDestination,
 } from "../services/notificationRoutingService";
-import { recordIncomingNotification } from "../services/pushNotificationService";
+import {
+  isRemotePushSupportedInCurrentRuntime,
+  recordIncomingNotification,
+  subscribeToPushTokenRefresh,
+  syncExistingPushTokenIfGrantedAsync,
+} from "../services/pushNotificationService";
 
 // Tahan native splash screen agar tidak tertutup sebelum custom splash siap (Hanya native Android & iOS)
 if (Platform.OS !== "web") {
@@ -77,13 +83,36 @@ function RootNavigation() {
       void clearUserScopedLocalNotificationsAsync(prevUserId);
     }
 
+    if (
+      currentUserId &&
+      currentUserId !== prevUserId &&
+      isRemotePushSupportedInCurrentRuntime()
+    ) {
+      void syncExistingPushTokenIfGrantedAsync();
+    }
+
     previousUserIdRef.current = currentUserId;
   }, [isLoading, session, user]);
 
-  // Sembunyikan native splash screen begitu JS engine siap (Hanya native Android & iOS)
+  // Sinkronkan ulang token push secara otomatis ketika FCM/APNs melakukan rotasi token saat sesi aktif
+  // (hanya pada Development Build / Production Build di perangkat fisik; dilewati pada Expo Go & Web)
+  useEffect(() => {
+    if (
+      isLoading ||
+      !session ||
+      !user ||
+      !isRemotePushSupportedInCurrentRuntime()
+    ) {
+      return;
+    }
+    return subscribeToPushTokenRefresh();
+  }, [isLoading, session, user]);
+
+  // Sembunyikan native splash screen begitu JS engine siap & siapkan Android notification channels CareFam
   useEffect(() => {
     if (Platform.OS !== "web") {
       SplashScreen.hideAsync().catch(() => {});
+      void ensureAllCareFamNotificationChannelsAsync();
     }
   }, []);
 
