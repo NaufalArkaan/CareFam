@@ -334,7 +334,11 @@ export default function AdminMedicalRecordsScreen() {
         </ScrollView>
 
         {/* Sub-Filter: Status Ketersediaan Catatan Diagnosis */}
-        <View style={styles.subFilterRow}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.subFilterRow}
+        >
           <Text style={{ fontSize: 11, color: adminColors.textMuted, fontWeight: '600' }}>
             Filter Diagnosis:
           </Text>
@@ -389,7 +393,7 @@ export default function AdminMedicalRecordsScreen() {
               ⏳ Belum Ada Hasil
             </Text>
           </Pressable>
-        </View>
+        </ScrollView>
       </View>
 
       {/* Baris Total Counter */}

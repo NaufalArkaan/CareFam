@@ -153,8 +153,9 @@ export const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginTop: 4,
-    marginBottom: 8,
+    paddingTop: 4,
+    paddingBottom: 8,
+    paddingRight: 8,
   },
   subFilterPill: {
     paddingHorizontal: 10,

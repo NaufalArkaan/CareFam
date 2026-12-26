@@ -18,8 +18,8 @@ import {
 import { colors } from "../../constants/theme";
 import { loginStyles as styles } from "../../styles/login.styles";
 import { UserRole } from "../../types";
-import { getAccountsByRole, getLoginContent } from "../../utils/login";
-import { getHomeRoute, getRoleLabel } from "../../utils/roleRoute";
+import { getLoginContent } from "../../utils/login";
+import { getHomeRoute } from "../../utils/roleRoute";
 import { Header } from "./Header";
 import { PrimaryButton } from "./PrimaryButton";
 import { signInUser, signUpUser } from "../../services/authService";
@@ -34,9 +34,6 @@ export const LoginForm: React.FC<LoginFormProps> = ({ role }) => {
 
   // RUBRIK: Custom Function & Loop (Mendapatkan konten login via for...of loop)
   const content = getLoginContent(role);
-
-  // RUBRIK: Custom Function & Loop (Mendapatkan akun demo via for...of loop)
-  const demoAccounts = getAccountsByRole(role);
 
   // RUBRIK: Custom Function & Loop (Mendapatkan rute halaman utama sesuai peran)
   const homeRoute = getHomeRoute(role);
@@ -474,47 +471,6 @@ export const LoginForm: React.FC<LoginFormProps> = ({ role }) => {
                   <Text style={styles.altLinkText}>{content.altLabel}</Text>
                 </Pressable>
               </Link>
-            </View>
-
-            {/* Kartu Akun Demo (Dapat diklik untuk auto-fill saat testing) */}
-            <View style={styles.demoSection}>
-              <Text style={styles.demoTitle}>
-                {isAdmin ? "Akun Demo Admin" : "Akun Demo Pengguna"}
-              </Text>
-
-              {/* RUBRIK: Type & Array of Objects */}
-              {demoAccounts.map((account) => (
-                <Pressable
-                  key={account.id}
-                  disabled={isLoading}
-                  style={styles.accountCard}
-                  onPress={() => {
-                    setEmail(account.email);
-                    setPassword("carefam123");
-                    if (isRegistering) {
-                      setCallsign(account.name);
-                    }
-                  }}
-                >
-                  <View style={styles.accountIcon}>
-                    <Ionicons
-                      name={isAdmin ? "shield-checkmark" : "people"}
-                      size={20}
-                      color="#2563EB"
-                    />
-                  </View>
-                  <View style={styles.accountInfo}>
-                    <Text style={styles.accountName}>{account.name}</Text>
-                    <Text style={styles.accountEmail}>{account.email}</Text>
-                    <View style={styles.badgeWrapper}>
-                      <Text style={styles.accountRoleBadge}>
-                        {getRoleLabel(account.role).toUpperCase()}
-                      </Text>
-                    </View>
-                  </View>
-                  <Ionicons name="chevron-forward" size={18} color="#94A3B8" />
-                </Pressable>
-              ))}
             </View>
 
             {/* Catatan Status Auth */}
