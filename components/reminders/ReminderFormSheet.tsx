@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -10,10 +10,13 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import type { FamilyGroupSummary } from '../../services/familyService';
 import {
+  getDeviceTimezone,
   getLocalDateString,
   parseLocalDate,
   parseTimeHHMM,
@@ -27,6 +30,8 @@ import {
   HealthReminderCategory,
   HealthReminderFrequency,
   HealthReminderItem,
+  HealthReminderRecipientMode,
+  HealthReminderScope,
   isDayBasedOffset,
   REMINDER_CATEGORIES,
   REMINDER_FREQUENCIES,
@@ -38,15 +43,45 @@ import { ExactTimePicker } from '../common/ExactTimePicker';
 export interface ReminderFormSheetProps {
   visible: boolean;
   mode: 'create' | 'edit';
+  activeUserId: string;
   initialItem?: HealthReminderItem | null;
   initialDate?: string | null;
   familyMembers: readonly FamilyMember[];
+  familyGroups: readonly FamilyGroupSummary[];
   isSubmitting: boolean;
   onClose: () => void;
   onSubmit: (input: CreateHealthReminderInput) => Promise<void>;
 }
 
+type AudienceChoice = 'self' | 'selected' | 'all';
+
 const QUICK_TIMES = ['07:00', '12:00', '18:00', '20:00'] as const;
+
+const AUDIENCE_OPTIONS: ReadonlyArray<{
+  key: AudienceChoice;
+  label: string;
+  description: string;
+  icon: keyof typeof Ionicons.glyphMap;
+}> = [
+  {
+    key: 'self',
+    label: 'Diri Sendiri',
+    description: 'Hanya terlihat dan berbunyi untuk Anda',
+    icon: 'person-outline',
+  },
+  {
+    key: 'selected',
+    label: 'Anggota Tertentu',
+    description: 'Pilih anggota keluarga yang ingin diingatkan',
+    icon: 'people-outline',
+  },
+  {
+    key: 'all',
+    label: 'Seluruh Keluarga',
+    description: 'Berlaku untuk semua anggota aktif di grup keluarga',
+    icon: 'home-outline',
+  },
+];
 
 function addDaysToLocalDate(baseDateStr: string, deltaDays: number): string {
   const base = parseLocalDate(baseDateStr) ?? new Date();
@@ -58,21 +93,47 @@ function addDaysToLocalDate(baseDateStr: string, deltaDays: number): string {
   return getLocalDateString(next);
 }
 
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'K';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
+}
+
 export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
   visible,
   mode,
+  activeUserId,
   initialItem,
   initialDate,
   familyMembers,
+  familyGroups,
   isSubmitting,
   onClose,
   onSubmit,
 }) => {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight, fontScale } =
+    useWindowDimensions();
+
+  const isWideLayout = windowWidth >= 600 && fontScale <= 1.15;
+  const isCompactWidth = windowWidth < 360 || fontScale > 1.15;
+  const horizontalPad = isCompactWidth ? 16 : 20;
+  const sheetMaxHeight = Math.max(
+    420,
+    Math.min(windowHeight * 0.92, Platform.OS === 'web' ? 780 : windowHeight * 0.92)
+  );
 
   const [title, setTitle] = useState('');
+  const [audienceChoice, setAudienceChoice] = useState<AudienceChoice>('self');
+  const [selectedFamilyId, setSelectedFamilyId] = useState<string | null>(null);
+  const [selectedRecipientUserIds, setSelectedRecipientUserIds] = useState<
+    string[]
+  >([]);
   const [familyMemberId, setFamilyMemberId] = useState<string | null>(null);
   const [familyMemberName, setFamilyMemberName] = useState<string>('Pribadi');
+  const [isSubjectPickerOpen, setIsSubjectPickerOpen] =
+    useState<boolean>(false);
   const [category, setCategory] = useState<HealthReminderCategory>('medication');
   const [dateStr, setDateStr] = useState<string>(getLocalDateString());
   const [hour, setHour] = useState<number>(8);
@@ -91,12 +152,50 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
   const [notes, setNotes] = useState<string>('');
   const [validationError, setValidationError] = useState<string | null>(null);
 
+  const hasFamilyGroup = familyGroups.length > 0;
+
+  const membersInSelectedGroup = useMemo(() => {
+    if (!selectedFamilyId) return [];
+    return familyMembers.filter((m) => m.familyId === selectedFamilyId);
+  }, [familyMembers, selectedFamilyId]);
+
+  const linkedRecipientsInGroup = useMemo(
+    () =>
+      membersInSelectedGroup.filter(
+        (m): m is FamilyMember & { userId: string } =>
+          typeof m.userId === 'string' && m.userId.trim().length > 0
+      ),
+    [membersInSelectedGroup]
+  );
+
+  const selectedSubjectLabel = useMemo(() => {
+    if (!familyMemberId) return 'Sesuai penerima';
+    const found = membersInSelectedGroup.find((m) => m.id === familyMemberId);
+    return found ? found.name : familyMemberName || 'Sesuai penerima';
+  }, [familyMemberId, familyMemberName, membersInSelectedGroup]);
+
   useEffect(() => {
     if (!visible) return;
     setValidationError(null);
+    setIsSubjectPickerOpen(false);
+
+    const defaultGroupId = familyGroups[0]?.id ?? null;
 
     if (mode === 'edit' && initialItem) {
       setTitle(initialItem.title);
+      if (initialItem.scope === 'family') {
+        setAudienceChoice(
+          initialItem.recipientMode === 'all' ? 'all' : 'selected'
+        );
+        setSelectedFamilyId(initialItem.familyId ?? defaultGroupId);
+        setSelectedRecipientUserIds(
+          initialItem.recipients.map((r) => r.recipientUserId)
+        );
+      } else {
+        setAudienceChoice('self');
+        setSelectedFamilyId(defaultGroupId);
+        setSelectedRecipientUserIds([]);
+      }
       setFamilyMemberId(initialItem.familyMemberId);
       setFamilyMemberName(initialItem.familyMemberName || 'Pribadi');
       setCategory(initialItem.category);
@@ -122,14 +221,16 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
       );
       setNotes(initialItem.notes ?? '');
     } else {
-      const defaultMember = familyMembers[0] ?? null;
       const prefillDate =
         initialDate && parseLocalDate(initialDate)
           ? initialDate
           : getLocalDateString();
       setTitle('');
-      setFamilyMemberId(defaultMember ? defaultMember.id : null);
-      setFamilyMemberName(defaultMember ? defaultMember.name : 'Pribadi');
+      setAudienceChoice('self');
+      setSelectedFamilyId(defaultGroupId);
+      setSelectedRecipientUserIds([]);
+      setFamilyMemberId(null);
+      setFamilyMemberName('Pribadi');
       setCategory('medication');
       setDateStr(prefillDate);
       setHour(8);
@@ -141,12 +242,43 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
       setCustomOffsetInput('45');
       setNotes('');
     }
-  }, [visible, mode, initialItem, initialDate, familyMembers]);
+  }, [visible, mode, initialItem, initialDate, familyGroups]);
+
+  const handleSelectAudience = (nextChoice: AudienceChoice) => {
+    if (nextChoice !== 'self' && !hasFamilyGroup) {
+      setValidationError(
+        'Buat atau gabung grup keluarga di menu Keluarga terlebih dahulu.'
+      );
+      return;
+    }
+    setValidationError(null);
+    setAudienceChoice(nextChoice);
+    setIsSubjectPickerOpen(false);
+
+    if (nextChoice === 'self') {
+      setFamilyMemberId(null);
+      setFamilyMemberName('Pribadi');
+      setSelectedRecipientUserIds([]);
+    } else {
+      const targetGroupId = selectedFamilyId ?? familyGroups[0]?.id ?? null;
+      setSelectedFamilyId(targetGroupId);
+      if (familyMemberName === 'Pribadi') {
+        setFamilyMemberName('Keluarga');
+      }
+    }
+  };
+
+  const toggleRecipientUser = (recipientUserId: string) => {
+    setSelectedRecipientUserIds((prev) =>
+      prev.includes(recipientUserId)
+        ? prev.filter((id) => id !== recipientUserId)
+        : [...prev, recipientUserId]
+    );
+  };
 
   const toggleOffset = (key: ReminderNotificationOffsetKey) => {
     setSelectedOffsets((prev) => {
       if (prev.includes(key)) {
-        // Pastikan minimal 1 waktu pemberitahuan tetap dipilih
         if (prev.length === 1) return prev;
         return prev.filter((item) => item !== key);
       }
@@ -170,6 +302,35 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
       return;
     }
 
+    const scope: HealthReminderScope =
+      audienceChoice === 'self' ? 'personal' : 'family';
+    const recipientMode: HealthReminderRecipientMode =
+      audienceChoice === 'self'
+        ? 'self'
+        : audienceChoice === 'all'
+          ? 'all'
+          : 'selected';
+
+    if (scope === 'family' && !selectedFamilyId) {
+      setValidationError('Pilih grup keluarga terlebih dahulu.');
+      return;
+    }
+
+    const validGroupUserIds = new Set(
+      linkedRecipientsInGroup.map((m) => m.userId)
+    );
+    const cleanedRecipientUserIds =
+      recipientMode === 'selected'
+        ? selectedRecipientUserIds.filter((uid) => validGroupUserIds.has(uid))
+        : [];
+
+    if (recipientMode === 'selected' && cleanedRecipientUserIds.length === 0) {
+      setValidationError(
+        'Pilih minimal satu anggota keluarga penerima pengingat.'
+      );
+      return;
+    }
+
     let parsedCustomMinutes: number | null = null;
     if (hasCustomSelected) {
       const num = Number.parseInt(customOffsetInput.replace(/\D/g, ''), 10);
@@ -182,7 +343,6 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
       parsedCustomMinutes = num;
     }
 
-    // Jika frekuensi harian, otomatis keluarkan offset H-1/H-2/H-7 yang hanya relevan untuk sekali/mingguan
     const effectiveOffsets =
       frequency === 'daily'
         ? selectedOffsets.filter((key) => !isDayBasedOffset(key))
@@ -193,18 +353,49 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
         ? effectiveOffsets
         : [...DEFAULT_NOTIFICATION_OFFSETS];
 
+    const recipientMemberIdByUserId: Record<string, string | null> = {};
+    for (const member of linkedRecipientsInGroup) {
+      recipientMemberIdByUserId[member.userId] = member.id;
+    }
+
+    const effectiveSubjectMemberId =
+      scope === 'family' &&
+      familyMemberId &&
+      membersInSelectedGroup.some((m) => m.id === familyMemberId)
+        ? familyMemberId
+        : null;
+
+    const effectiveSubjectName =
+      scope === 'personal'
+        ? 'Pribadi'
+        : effectiveSubjectMemberId
+          ? familyMemberName
+          : recipientMode === 'all'
+            ? 'Seluruh Keluarga'
+            : cleanedRecipientUserIds.length === 1
+              ? linkedRecipientsInGroup.find(
+                  (m) => m.userId === cleanedRecipientUserIds[0]
+                )?.name ?? 'Anggota Keluarga'
+              : `${cleanedRecipientUserIds.length} Anggota Keluarga`;
+
     setValidationError(null);
     const formattedTime = `${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`;
 
     try {
       await onSubmit({
         title: cleanTitle,
-        familyMemberId,
-        familyMemberName,
+        scope,
+        recipientMode,
+        familyId: scope === 'family' ? selectedFamilyId : null,
+        recipientUserIds: cleanedRecipientUserIds,
+        recipientMemberIdByUserId,
+        familyMemberId: effectiveSubjectMemberId,
+        familyMemberName: effectiveSubjectName,
         category,
         date: dateStr.trim(),
         time: formattedTime,
         frequency,
+        timezone: getDeviceTimezone(),
         notes: notes.trim() || null,
         isActive: initialItem?.isActive ?? true,
         notificationOffsets: finalOffsets,
@@ -227,47 +418,64 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
     <Modal
       visible={visible}
       transparent
+      statusBarTranslucent
       animationType="fade"
       onRequestClose={onClose}
     >
       <KeyboardAvoidingView
-        style={styles.backdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[
+          styles.backdrop,
+          isWideLayout && styles.backdropCentered,
+        ]}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
-        <Pressable style={styles.backdropDismiss} onPress={onClose} />
+        <Pressable
+          style={styles.backdropDismiss}
+          onPress={onClose}
+          accessibilityLabel="Tutup jendela pengingat"
+        />
 
         <View
           style={[
             styles.sheetContainer,
-            { paddingBottom: Math.max(insets.bottom + 16, 22) },
+            isWideLayout && styles.sheetContainerWide,
+            { maxHeight: sheetMaxHeight },
           ]}
         >
-          <View style={styles.sheetHandle} />
-
-          <View style={styles.sheetHeader}>
-            <Text style={styles.sheetTitle}>
-              {mode === 'edit' ? 'Edit Pengingat' : 'Tambah Pengingat'}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Tutup form pengingat"
-              hitSlop={8}
-              onPress={onClose}
-            >
-              <Ionicons name="close" size={22} color="#0B2039" />
-            </Pressable>
+          {/* Header Tetap */}
+          <View style={[styles.sheetHeaderWrap, { paddingHorizontal: horizontalPad }]}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>
+                {mode === 'edit' ? 'Edit Pengingat' : 'Tambah Pengingat'}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Tutup form pengingat"
+                hitSlop={10}
+                onPress={onClose}
+                style={styles.closeBtn}
+              >
+                <Ionicons name="close" size={20} color="#0B2039" />
+              </Pressable>
+            </View>
           </View>
 
+          {/* Konten Scrollable */}
           <ScrollView
+            style={styles.scrollArea}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.formScroll}
+            contentContainerStyle={[
+              styles.formScroll,
+              { paddingHorizontal: horizontalPad },
+            ]}
           >
             {validationError ? (
               <View style={styles.errorBox}>
                 <Ionicons
                   name="alert-circle-outline"
-                  size={16}
+                  size={17}
                   color="#DC2626"
                 />
                 <Text style={styles.errorText}>{validationError}</Text>
@@ -275,348 +483,677 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
             ) : null}
 
             {/* 1. Nama Pengingat */}
-            <Text style={styles.fieldLabel}>Nama Pengingat</Text>
-            <TextInput
-              style={styles.textInput}
-              placeholder="Contoh: Kontrol poli jantung RS"
-              placeholderTextColor="#8A9BB0"
-              value={title}
-              onChangeText={setTitle}
-              maxLength={100}
-              editable={!isSubmitting}
-            />
-
-            {/* 2. Anggota Keluarga */}
-            <Text style={styles.fieldLabel}>Anggota Keluarga</Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.horizontalChips}
-            >
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  setFamilyMemberId(null);
-                  setFamilyMemberName('Pribadi');
-                }}
-                style={[
-                  styles.chip,
-                  familyMemberId === null && styles.chipSelected,
-                ]}
-              >
-                <Ionicons
-                  name="person-outline"
-                  size={14}
-                  color={familyMemberId === null ? '#FFFFFF' : '#3878B8'}
-                />
-                <Text
-                  style={[
-                    styles.chipText,
-                    familyMemberId === null && styles.chipTextSelected,
-                  ]}
-                >
-                  Pribadi
-                </Text>
-              </Pressable>
-
-              {familyMembers.map((member) => {
-                const selected = familyMemberId === member.id;
-                return (
-                  <Pressable
-                    key={member.id}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      setFamilyMemberId(member.id);
-                      setFamilyMemberName(member.name);
-                    }}
-                    style={[styles.chip, selected && styles.chipSelected]}
-                  >
-                    <Text
-                      style={[
-                        styles.chipText,
-                        selected && styles.chipTextSelected,
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {member.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-
-            {/* 3. Kategori */}
-            <Text style={styles.fieldLabel}>Kategori</Text>
-            <View style={styles.wrapChips}>
-              {REMINDER_CATEGORIES.map((cat) => {
-                const selected = category === cat.key;
-                return (
-                  <Pressable
-                    key={cat.key}
-                    accessibilityRole="button"
-                    onPress={() => setCategory(cat.key)}
-                    style={[styles.chip, selected && styles.chipSelected]}
-                  >
-                    <Ionicons
-                      name={cat.icon}
-                      size={14}
-                      color={selected ? '#FFFFFF' : cat.tint}
-                    />
-                    <Text
-                      style={[
-                        styles.chipText,
-                        selected && styles.chipTextSelected,
-                      ]}
-                    >
-                      {cat.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* 4. Tanggal */}
-            <Text style={styles.fieldLabel}>Tanggal</Text>
-            <View style={styles.dateRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Mundurkan satu hari"
-                style={styles.stepSquare}
-                onPress={() =>
-                  setDateStr((prev) => addDaysToLocalDate(prev, -1))
-                }
-              >
-                <Ionicons name="chevron-back" size={16} color="#0B2039" />
-              </Pressable>
+            <View style={styles.sectionBlock}>
+              <Text style={styles.fieldLabel}>Nama Pengingat</Text>
               <TextInput
-                style={[styles.textInput, styles.dateInput]}
-                value={dateStr}
-                onChangeText={setDateStr}
-                placeholder="YYYY-MM-DD"
+                style={styles.textInput}
+                placeholder="Contoh: Minum obat rutin atau kontrol poli"
                 placeholderTextColor="#8A9BB0"
+                value={title}
+                onChangeText={setTitle}
+                maxLength={100}
                 editable={!isSubmitting}
               />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Majukan satu hari"
-                style={styles.stepSquare}
-                onPress={() =>
-                  setDateStr((prev) => addDaysToLocalDate(prev, 1))
+            </View>
+
+            {/* 2. Penerima Pengingat (Responsif: Vertical Compact List di HP, 3 Kolom di Layar Lebar) */}
+            <View style={styles.sectionBlock}>
+              <Text style={styles.fieldLabel}>Penerima Pengingat</Text>
+
+              <View
+                style={
+                  isWideLayout
+                    ? styles.audienceGridWide
+                    : styles.audienceListCard
                 }
               >
-                <Ionicons name="chevron-forward" size={16} color="#0B2039" />
-              </Pressable>
-            </View>
-            <View style={styles.quickPresetsRow}>
-              {[
-                { label: 'Hari Ini', value: todayStr },
-                { label: 'Besok', value: tomorrowStr },
-                { label: '+7 Hari', value: nextWeekStr },
-              ].map((preset) => {
-                const active = dateStr === preset.value;
-                return (
-                  <Pressable
-                    key={preset.label}
-                    style={[
-                      styles.smallPill,
-                      active && styles.smallPillSelected,
-                    ]}
-                    onPress={() => setDateStr(preset.value)}
-                  >
-                    <Text
+                {AUDIENCE_OPTIONS.map((opt, idx) => {
+                  const selected = audienceChoice === opt.key;
+                  const disabled = opt.key !== 'self' && !hasFamilyGroup;
+                  const isLast = idx === AUDIENCE_OPTIONS.length - 1;
+
+                  return (
+                    <Pressable
+                      key={opt.key}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected, disabled }}
+                      disabled={isSubmitting}
+                      onPress={() => handleSelectAudience(opt.key)}
                       style={[
-                        styles.smallPillText,
-                        active && styles.smallPillTextSelected,
+                        isWideLayout
+                          ? styles.audienceCardWide
+                          : styles.audienceRowItem,
+                        !isWideLayout && !isLast && styles.rowHairline,
+                        selected &&
+                          (isWideLayout
+                            ? styles.audienceCardWideSelected
+                            : styles.audienceRowItemSelected),
+                        disabled && styles.itemDisabled,
                       ]}
                     >
-                      {preset.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+                      {isWideLayout ? (
+                        <>
+                          <View style={styles.audienceWideTopRow}>
+                            <View
+                              style={[
+                                styles.audienceIconBox,
+                                selected && styles.audienceIconBoxSelected,
+                              ]}
+                            >
+                              <Ionicons
+                                name={opt.icon}
+                                size={16}
+                                color={selected ? '#FFFFFF' : '#3878B8'}
+                              />
+                            </View>
+                            <Ionicons
+                              name={
+                                selected ? 'checkmark-circle' : 'ellipse-outline'
+                              }
+                              size={20}
+                              color={selected ? '#0B2039' : '#CBD5E1'}
+                            />
+                          </View>
+                          <View style={styles.audienceTextColWide}>
+                            <Text
+                              style={[
+                                styles.audienceTitle,
+                                selected && styles.audienceTitleSelected,
+                              ]}
+                            >
+                              {opt.label}
+                            </Text>
+                            <Text style={styles.audienceDesc}>
+                              {opt.description}
+                            </Text>
+                          </View>
+                        </>
+                      ) : (
+                        <>
+                          <View
+                            style={[
+                              styles.audienceIconBox,
+                              selected && styles.audienceIconBoxSelected,
+                            ]}
+                          >
+                            <Ionicons
+                              name={opt.icon}
+                              size={16}
+                              color={selected ? '#FFFFFF' : '#3878B8'}
+                            />
+                          </View>
 
-            {/* 5. Waktu (Format 24 jam HH:mm, interval 1 menit + input manual numerik) */}
-            <Text style={styles.fieldLabel}>Waktu (24 Jam • Presisi 1 Menit)</Text>
-            <ExactTimePicker
-              hour={hour}
-              minute={minute}
-              disabled={isSubmitting}
-              accessibilityLabelPrefix="Waktu pengingat"
-              onChange={(nextH, nextM) => {
-                setHour(nextH);
-                setMinute(nextM);
-              }}
-            />
+                          <View style={styles.audienceTextCol}>
+                            <Text
+                              style={[
+                                styles.audienceTitle,
+                                selected && styles.audienceTitleSelected,
+                              ]}
+                            >
+                              {opt.label}
+                            </Text>
+                            <Text style={styles.audienceDesc}>
+                              {opt.description}
+                            </Text>
+                          </View>
 
-            <View style={styles.quickPresetsRow}>
-              {QUICK_TIMES.map((preset) => {
-                const parsed = parseTimeHHMM(preset);
-                const active = parsed.hour === hour && parsed.minute === minute;
-                return (
-                  <Pressable
-                    key={preset}
-                    style={[
-                      styles.smallPill,
-                      active && styles.smallPillSelected,
-                    ]}
-                    onPress={() => {
-                      setHour(parsed.hour);
-                      setMinute(parsed.minute);
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.smallPillText,
-                        active && styles.smallPillTextSelected,
-                      ]}
-                    >
-                      {preset}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* 6. Pengulangan */}
-            <Text style={styles.fieldLabel}>Pengulangan</Text>
-            <View style={styles.frequencyRow}>
-              {REMINDER_FREQUENCIES.map((freq) => {
-                const selected = frequency === freq.key;
-                return (
-                  <Pressable
-                    key={freq.key}
-                    accessibilityRole="button"
-                    onPress={() => setFrequency(freq.key)}
-                    style={[
-                      styles.frequencyChip,
-                      selected && styles.chipSelected,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.chipText,
-                        selected && styles.chipTextSelected,
-                      ]}
-                    >
-                      {freq.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* 7. Waktu Pemberitahuan Sebelum Jadwal (Multi-select) */}
-            <View style={styles.offsetHeaderRow}>
-              <Text style={styles.fieldLabel}>Notifikasi Sebelum Jadwal</Text>
-              <Text style={styles.fieldHint}>Bisa pilih lebih dari satu</Text>
-            </View>
-            <View style={styles.wrapChips}>
-              {REMINDER_OFFSET_OPTIONS.map((opt) => {
-                const isDisabledForDaily =
-                  frequency === 'daily' && opt.isDayBased;
-                const selected =
-                  !isDisabledForDaily && selectedOffsets.includes(opt.key);
-                return (
-                  <Pressable
-                    key={opt.key}
-                    accessibilityRole="button"
-                    disabled={isDisabledForDaily || isSubmitting}
-                    onPress={() => toggleOffset(opt.key)}
-                    style={[
-                      styles.chip,
-                      selected && styles.chipSelected,
-                      isDisabledForDaily && styles.chipDisabled,
-                    ]}
-                  >
-                    <Ionicons
-                      name={
-                        selected
-                          ? 'checkmark-circle'
-                          : 'notifications-outline'
-                      }
-                      size={14}
-                      color={
-                        isDisabledForDaily
-                          ? '#94A3B8'
-                          : selected
-                            ? '#FFFFFF'
-                            : '#3878B8'
-                      }
-                    />
-                    <Text
-                      style={[
-                        styles.chipText,
-                        selected && styles.chipTextSelected,
-                        isDisabledForDaily && styles.chipTextDisabled,
-                      ]}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* Jam Pemberitahuan H-1 / H-2 / H-7 */}
-            {frequency !== 'daily' && hasDayBeforeSelected ? (
-              <View style={styles.subConfigBox}>
-                <Text style={styles.subConfigTitle}>
-                  Jam Pemberitahuan H-1 / H-2 / H-7
-                </Text>
-                <ExactTimePicker
-                  hour={dayBeforeHour}
-                  minute={dayBeforeMinute}
-                  compact
-                  disabled={isSubmitting}
-                  accessibilityLabelPrefix="Jam H minus"
-                  onChange={(nextH, nextM) => {
-                    setDayBeforeHour(nextH);
-                    setDayBeforeMinute(nextM);
-                  }}
-                />
+                          <Ionicons
+                            name={
+                              selected ? 'checkmark-circle' : 'ellipse-outline'
+                            }
+                            size={20}
+                            color={selected ? '#0B2039' : '#CBD5E1'}
+                          />
+                        </>
+                      )}
+                    </Pressable>
+                  );
+                })}
               </View>
-            ) : null}
 
-            {/* Waktu Pemberitahuan Khusus */}
-            {hasCustomSelected ? (
-              <View style={styles.subConfigBox}>
-                <Text style={styles.subConfigTitle}>
-                  Waktu Khusus (Menit Sebelum Jadwal)
+              {!hasFamilyGroup ? (
+                <Text style={styles.helperNote}>
+                  Buat atau gabung grup keluarga di menu Keluarga untuk mengirim
+                  pengingat ke anggota keluarga.
                 </Text>
-                <View style={styles.customOffsetRow}>
-                  <TextInput
-                    style={[styles.textInput, styles.customOffsetInput]}
-                    value={customOffsetInput}
-                    onChangeText={(val) =>
-                      setCustomOffsetInput(val.replace(/\D/g, '').slice(0, 5))
-                    }
-                    keyboardType="number-pad"
-                    inputMode="numeric"
-                    placeholder="45"
-                    placeholderTextColor="#8A9BB0"
-                    editable={!isSubmitting}
-                  />
-                  <Text style={styles.customOffsetUnit}>
-                    menit sebelum jadwal
-                  </Text>
+              ) : null}
+
+              {/* Pilih Grup Keluarga (bila punya >1 grup) */}
+              {audienceChoice !== 'self' && familyGroups.length > 1 ? (
+                <View style={styles.subPanel}>
+                  <Text style={styles.subPanelTitle}>Grup Keluarga</Text>
+                  <View style={styles.wrapChips}>
+                    {familyGroups.map((grp) => {
+                      const active = grp.id === selectedFamilyId;
+                      return (
+                        <Pressable
+                          key={grp.id}
+                          style={[styles.chip, active && styles.chipSelected]}
+                          onPress={() => {
+                            setSelectedFamilyId(grp.id);
+                            setSelectedRecipientUserIds([]);
+                            setFamilyMemberId(null);
+                            setIsSubjectPickerOpen(false);
+                          }}
+                        >
+                          <Text
+                            style={[
+                              styles.chipText,
+                              active && styles.chipTextSelected,
+                            ]}
+                          >
+                            {grp.familyName}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                 </View>
+              ) : null}
+
+              {/* Daftar Penerima Compact (Khusus Anggota Tertentu) */}
+              {audienceChoice === 'selected' ? (
+                <View style={styles.subPanel}>
+                  <View style={styles.subPanelHeader}>
+                    <Text style={styles.subPanelTitle}>
+                      Pilih Anggota Penerima
+                    </Text>
+                    <Text style={styles.countBadgeText}>
+                      {selectedRecipientUserIds.length} dipilih
+                    </Text>
+                  </View>
+
+                  {linkedRecipientsInGroup.length === 0 ? (
+                    <Text style={styles.emptyPanelText}>
+                      Belum ada anggota dengan akun terhubung di grup ini.
+                    </Text>
+                  ) : (
+                    <View style={styles.compactListBox}>
+                      {linkedRecipientsInGroup.map((member, idx) => {
+                        const isChecked = selectedRecipientUserIds.includes(
+                          member.userId
+                        );
+                        const isSelf = member.userId === activeUserId;
+                        const isLast = idx === linkedRecipientsInGroup.length - 1;
+
+                        return (
+                          <Pressable
+                            key={member.id}
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: isChecked }}
+                            onPress={() => toggleRecipientUser(member.userId)}
+                            style={[
+                              styles.recipientRow,
+                              !isLast && styles.rowHairline,
+                              isChecked && styles.recipientRowSelected,
+                            ]}
+                          >
+                            <View
+                              style={[
+                                styles.recipientAvatar,
+                                isChecked && styles.recipientAvatarSelected,
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.recipientAvatarText,
+                                  isChecked && styles.recipientAvatarTextSelected,
+                                ]}
+                              >
+                                {getInitials(member.name)}
+                              </Text>
+                            </View>
+
+                            <View style={styles.recipientInfo}>
+                              <View style={styles.recipientNameLine}>
+                                <Text style={styles.recipientName}>
+                                  {member.name}
+                                </Text>
+                                {isSelf ? (
+                                  <View style={styles.selfBadge}>
+                                    <Text style={styles.selfBadgeText}>Saya</Text>
+                                  </View>
+                                ) : null}
+                              </View>
+                              <Text style={styles.recipientRel}>
+                                {member.relationship}
+                              </Text>
+                            </View>
+
+                            <Ionicons
+                              name={isChecked ? 'checkbox' : 'square-outline'}
+                              size={20}
+                              color={isChecked ? '#0B2039' : '#94A3B8'}
+                            />
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  )}
+                </View>
+              ) : null}
+
+              {/* Subjek Pengingat — Dropdown / Expandable List (Menampilkan Seluruh Anggota Tanpa Clipping) */}
+              {audienceChoice !== 'self' && membersInSelectedGroup.length > 0 ? (
+                <View style={styles.subPanel}>
+                  <View style={styles.subPanelHeader}>
+                    <Text style={styles.subPanelTitle}>Subjek Pengingat</Text>
+                    <Text style={styles.fieldHint}>Opsional</Text>
+                  </View>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: isSubjectPickerOpen }}
+                    onPress={() =>
+                      setIsSubjectPickerOpen((prev) => !prev)
+                    }
+                    style={styles.dropdownTrigger}
+                  >
+                    <View style={styles.dropdownTriggerLeft}>
+                      <Ionicons
+                        name="person-circle-outline"
+                        size={18}
+                        color="#3878B8"
+                      />
+                      <Text style={styles.dropdownTriggerText}>
+                        {selectedSubjectLabel}
+                      </Text>
+                    </View>
+                    <Ionicons
+                      name={isSubjectPickerOpen ? 'chevron-up' : 'chevron-down'}
+                      size={18}
+                      color="#53687E"
+                    />
+                  </Pressable>
+
+                  {isSubjectPickerOpen ? (
+                    <View style={styles.compactListBox}>
+                      <Pressable
+                        accessibilityRole="radio"
+                        accessibilityState={{ selected: familyMemberId === null }}
+                        onPress={() => {
+                          setFamilyMemberId(null);
+                          setFamilyMemberName('Keluarga');
+                          setIsSubjectPickerOpen(false);
+                        }}
+                        style={[
+                          styles.subjectOptionRow,
+                          styles.rowHairline,
+                          familyMemberId === null && styles.recipientRowSelected,
+                        ]}
+                      >
+                        <View style={styles.recipientInfo}>
+                          <Text style={styles.recipientName}>
+                            Sesuai penerima
+                          </Text>
+                          <Text style={styles.recipientRel}>
+                            Tidak terikat satu anggota khusus
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name={
+                            familyMemberId === null
+                              ? 'checkmark-circle'
+                              : 'ellipse-outline'
+                          }
+                          size={19}
+                          color={
+                            familyMemberId === null ? '#0B2039' : '#CBD5E1'
+                          }
+                        />
+                      </Pressable>
+
+                      {membersInSelectedGroup.map((member, idx) => {
+                        const selected = familyMemberId === member.id;
+                        const isLast = idx === membersInSelectedGroup.length - 1;
+                        return (
+                          <Pressable
+                            key={member.id}
+                            accessibilityRole="radio"
+                            accessibilityState={{ selected }}
+                            onPress={() => {
+                              setFamilyMemberId(member.id);
+                              setFamilyMemberName(member.name);
+                              setIsSubjectPickerOpen(false);
+                            }}
+                            style={[
+                              styles.subjectOptionRow,
+                              !isLast && styles.rowHairline,
+                              selected && styles.recipientRowSelected,
+                            ]}
+                          >
+                            <View style={styles.recipientAvatar}>
+                              <Text style={styles.recipientAvatarText}>
+                                {getInitials(member.name)}
+                              </Text>
+                            </View>
+                            <View style={styles.recipientInfo}>
+                              <Text style={styles.recipientName}>
+                                {member.name}
+                              </Text>
+                              <Text style={styles.recipientRel}>
+                                {member.relationship}
+                              </Text>
+                            </View>
+                            <Ionicons
+                              name={
+                                selected
+                                  ? 'checkmark-circle'
+                                  : 'ellipse-outline'
+                              }
+                              size={19}
+                              color={selected ? '#0B2039' : '#CBD5E1'}
+                            />
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+
+            {/* 3. Kategori */}
+            <View style={styles.sectionBlock}>
+              <Text style={styles.fieldLabel}>Kategori</Text>
+              <View style={styles.wrapChips}>
+                {REMINDER_CATEGORIES.map((cat) => {
+                  const selected = category === cat.key;
+                  return (
+                    <Pressable
+                      key={cat.key}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      onPress={() => setCategory(cat.key)}
+                      style={[styles.chip, selected && styles.chipSelected]}
+                    >
+                      <Ionicons
+                        name={cat.icon}
+                        size={14}
+                        color={selected ? '#FFFFFF' : cat.tint}
+                      />
+                      <Text
+                        style={[
+                          styles.chipText,
+                          selected && styles.chipTextSelected,
+                        ]}
+                      >
+                        {cat.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </View>
-            ) : null}
+            </View>
 
-            {/* 8. Catatan Opsional */}
-            <Text style={styles.fieldLabel}>Catatan (Opsional)</Text>
-            <TextInput
-              style={[styles.textInput, styles.notesInput]}
-              placeholder="Contoh: Bawa hasil laboratorium terbaru"
-              placeholderTextColor="#8A9BB0"
-              value={notes}
-              onChangeText={setNotes}
-              multiline
-              maxLength={240}
-              editable={!isSubmitting}
-            />
+            {/* 4. Tanggal & Waktu */}
+            <View style={styles.sectionBlock}>
+              <Text style={styles.fieldLabel}>Tanggal</Text>
+              <View style={styles.dateRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Mundurkan satu hari"
+                  style={styles.stepSquare}
+                  onPress={() =>
+                    setDateStr((prev) => addDaysToLocalDate(prev, -1))
+                  }
+                >
+                  <Ionicons name="chevron-back" size={16} color="#0B2039" />
+                </Pressable>
+                <TextInput
+                  style={[styles.textInput, styles.dateInput]}
+                  value={dateStr}
+                  onChangeText={setDateStr}
+                  placeholder="YYYY-MM-DD"
+                  placeholderTextColor="#8A9BB0"
+                  editable={!isSubmitting}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Majukan satu hari"
+                  style={styles.stepSquare}
+                  onPress={() =>
+                    setDateStr((prev) => addDaysToLocalDate(prev, 1))
+                  }
+                >
+                  <Ionicons name="chevron-forward" size={16} color="#0B2039" />
+                </Pressable>
+              </View>
 
+              <View style={styles.quickPresetsRow}>
+                {[
+                  { label: 'Hari Ini', value: todayStr },
+                  { label: 'Besok', value: tomorrowStr },
+                  { label: '+7 Hari', value: nextWeekStr },
+                ].map((preset) => {
+                  const active = dateStr === preset.value;
+                  return (
+                    <Pressable
+                      key={preset.label}
+                      style={[
+                        styles.smallPill,
+                        active && styles.smallPillSelected,
+                      ]}
+                      onPress={() => setDateStr(preset.value)}
+                    >
+                      <Text
+                        style={[
+                          styles.smallPillText,
+                          active && styles.smallPillTextSelected,
+                        ]}
+                      >
+                        {preset.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={[styles.fieldLabel, styles.subFieldSpacing]}>
+                Waktu (Format 24 Jam)
+              </Text>
+              <ExactTimePicker
+                hour={hour}
+                minute={minute}
+                disabled={isSubmitting}
+                accessibilityLabelPrefix="Waktu pengingat"
+                onChange={(nextH, nextM) => {
+                  setHour(nextH);
+                  setMinute(nextM);
+                }}
+              />
+
+              <View style={styles.quickPresetsRow}>
+                {QUICK_TIMES.map((preset) => {
+                  const parsed = parseTimeHHMM(preset);
+                  const active = parsed.hour === hour && parsed.minute === minute;
+                  return (
+                    <Pressable
+                      key={preset}
+                      style={[
+                        styles.smallPill,
+                        active && styles.smallPillSelected,
+                      ]}
+                      onPress={() => {
+                        setHour(parsed.hour);
+                        setMinute(parsed.minute);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.smallPillText,
+                          active && styles.smallPillTextSelected,
+                        ]}
+                      >
+                        {preset}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {/* 5. Pengulangan */}
+            <View style={styles.sectionBlock}>
+              <Text style={styles.fieldLabel}>Pengulangan</Text>
+              <View
+                style={[
+                  styles.frequencyRow,
+                  isCompactWidth && styles.frequencyRowWrap,
+                ]}
+              >
+                {REMINDER_FREQUENCIES.map((freq) => {
+                  const selected = frequency === freq.key;
+                  return (
+                    <Pressable
+                      key={freq.key}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      onPress={() => setFrequency(freq.key)}
+                      style={[
+                        styles.frequencyChip,
+                        isCompactWidth && styles.frequencyChipCompact,
+                        selected && styles.chipSelected,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          selected && styles.chipTextSelected,
+                        ]}
+                      >
+                        {freq.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {/* 6. Waktu Pemberitahuan Sebelum Jadwal */}
+            <View style={styles.sectionBlock}>
+              <View style={styles.offsetHeaderRow}>
+                <Text style={styles.fieldLabel}>Waktu Pemberitahuan</Text>
+                <Text style={styles.fieldHint}>Bisa pilih lebih dari satu</Text>
+              </View>
+              <View style={styles.wrapChips}>
+                {REMINDER_OFFSET_OPTIONS.map((opt) => {
+                  const isDisabledForDaily =
+                    frequency === 'daily' && opt.isDayBased;
+                  const selected =
+                    !isDisabledForDaily && selectedOffsets.includes(opt.key);
+                  return (
+                    <Pressable
+                      key={opt.key}
+                      accessibilityRole="button"
+                      disabled={isDisabledForDaily || isSubmitting}
+                      onPress={() => toggleOffset(opt.key)}
+                      style={[
+                        styles.chip,
+                        selected && styles.chipSelected,
+                        isDisabledForDaily && styles.itemDisabled,
+                      ]}
+                    >
+                      <Ionicons
+                        name={
+                          selected
+                            ? 'checkmark-circle'
+                            : 'notifications-outline'
+                        }
+                        size={14}
+                        color={
+                          isDisabledForDaily
+                            ? '#94A3B8'
+                            : selected
+                              ? '#FFFFFF'
+                              : '#3878B8'
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.chipText,
+                          selected && styles.chipTextSelected,
+                          isDisabledForDaily && styles.chipTextDisabled,
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {frequency !== 'daily' && hasDayBeforeSelected ? (
+                <View style={styles.subPanel}>
+                  <Text style={styles.subPanelTitle}>
+                    Jam Pemberitahuan H-1 / H-2 / H-7
+                  </Text>
+                  <ExactTimePicker
+                    hour={dayBeforeHour}
+                    minute={dayBeforeMinute}
+                    compact
+                    disabled={isSubmitting}
+                    accessibilityLabelPrefix="Jam H minus"
+                    onChange={(nextH, nextM) => {
+                      setDayBeforeHour(nextH);
+                      setDayBeforeMinute(nextM);
+                    }}
+                  />
+                </View>
+              ) : null}
+
+              {hasCustomSelected ? (
+                <View style={styles.subPanel}>
+                  <Text style={styles.subPanelTitle}>
+                    Waktu Khusus (Menit Sebelum Jadwal)
+                  </Text>
+                  <View style={styles.customOffsetRow}>
+                    <TextInput
+                      style={[styles.textInput, styles.customOffsetInput]}
+                      value={customOffsetInput}
+                      onChangeText={(val) =>
+                        setCustomOffsetInput(val.replace(/\D/g, '').slice(0, 5))
+                      }
+                      keyboardType="number-pad"
+                      inputMode="numeric"
+                      placeholder="45"
+                      placeholderTextColor="#8A9BB0"
+                      editable={!isSubmitting}
+                    />
+                    <Text style={styles.customOffsetUnit}>
+                      menit sebelum jadwal
+                    </Text>
+                  </View>
+                </View>
+              ) : null}
+            </View>
+
+            {/* 7. Catatan Opsional */}
+            <View style={styles.sectionBlock}>
+              <Text style={styles.fieldLabel}>Catatan (Opsional)</Text>
+              <TextInput
+                style={[styles.textInput, styles.notesInput]}
+                placeholder="Contoh: Bawa hasil laboratorium terbaru"
+                placeholderTextColor="#8A9BB0"
+                value={notes}
+                onChangeText={setNotes}
+                multiline
+                maxLength={240}
+                editable={!isSubmitting}
+              />
+            </View>
+          </ScrollView>
+
+          {/* Footer Tetap (Aman terhadap Safe Area & Android Navigation Bar) */}
+          <View
+            style={[
+              styles.sheetFooter,
+              {
+                paddingHorizontal: horizontalPad,
+                paddingBottom: Math.max(insets.bottom + 14, 18),
+              },
+            ]}
+          >
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Simpan pengingat kesehatan"
@@ -638,7 +1175,7 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
                 </Text>
               )}
             </Pressable>
-          </ScrollView>
+          </View>
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -648,19 +1185,53 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(11, 32, 57, 0.38)',
+    backgroundColor: 'rgba(11, 32, 57, 0.42)',
     justifyContent: 'flex-end',
   },
+  backdropCentered: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
   backdropDismiss: {
-    flex: 1,
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
   },
   sheetContainer: {
+    width: '100%',
     backgroundColor: '#FFFFFF',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    paddingHorizontal: 20,
+    overflow: 'hidden',
+    flexShrink: 1,
+  },
+  sheetContainerWide: {
+    maxWidth: 560,
+    borderRadius: 24,
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0B2039',
+        shadowOffset: { width: 0, height: 12 },
+        shadowOpacity: 0.16,
+        shadowRadius: 28,
+      },
+      android: {
+        elevation: 10,
+      },
+      web: {
+        boxShadow: '0 16px 40px rgba(11, 32, 57, 0.18)',
+      },
+    }),
+  },
+  sheetHeaderWrap: {
     paddingTop: 10,
-    maxHeight: '90%',
+    paddingBottom: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#EEF4FA',
+    backgroundColor: '#FFFFFF',
   },
   sheetHandle: {
     width: 40,
@@ -668,56 +1239,313 @@ const styles = StyleSheet.create({
     borderRadius: 2,
     backgroundColor: '#DCEAF8',
     alignSelf: 'center',
-    marginBottom: 14,
+    marginBottom: 12,
   },
   sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 12,
+    gap: 12,
   },
   sheetTitle: {
-    fontSize: 17.5,
+    flex: 1,
+    fontSize: 18,
     fontWeight: '700',
     color: '#0B2039',
+    letterSpacing: -0.2,
+  },
+  closeBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#F1F6FC',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scrollArea: {
+    flexGrow: 0,
+    flexShrink: 1,
   },
   formScroll: {
-    paddingBottom: 14,
+    paddingTop: 14,
+    paddingBottom: 24,
+    gap: 18,
+  },
+  sectionBlock: {
+    gap: 8,
+  },
+  subFieldSpacing: {
+    marginTop: 8,
   },
   errorBox: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     backgroundColor: '#FEF2F2',
-    borderRadius: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#FECACA',
     paddingHorizontal: 12,
     paddingVertical: 10,
-    marginBottom: 12,
   },
   errorText: {
     flex: 1,
     fontSize: 12.5,
     color: '#DC2626',
     fontWeight: '600',
+    lineHeight: 17,
   },
   fieldLabel: {
-    fontSize: 12.5,
+    fontSize: 13,
     fontWeight: '700',
     color: '#0B2039',
-    marginTop: 12,
-    marginBottom: 6,
   },
   offsetHeaderRow: {
     flexDirection: 'row',
     alignItems: 'baseline',
     justifyContent: 'space-between',
-    gap: 8,
+    flexWrap: 'wrap',
+    gap: 6,
   },
   fieldHint: {
-    fontSize: 11,
-    fontWeight: '600',
+    fontSize: 11.5,
+    fontWeight: '500',
     color: '#53687E',
   },
+  helperNote: {
+    fontSize: 12,
+    color: '#53687E',
+    lineHeight: 17,
+    marginTop: 2,
+  },
+  // ===== Penerima Pengingat (Responsif tanpa ellipsis) =====
+  audienceListCard: {
+    backgroundColor: '#F8FBFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E4EEF8',
+    overflow: 'hidden',
+  },
+  audienceRowItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 50,
+  },
+  audienceRowItemSelected: {
+    backgroundColor: '#EDF4FC',
+  },
+  audienceGridWide: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  audienceCardWide: {
+    flex: 1,
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#F8FBFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E4EEF8',
+    padding: 12,
+  },
+  audienceCardWideSelected: {
+    backgroundColor: '#EDF4FC',
+    borderColor: '#3878B8',
+  },
+  audienceIconBox: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    backgroundColor: '#E5F0FC',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  audienceIconBoxSelected: {
+    backgroundColor: '#0B2039',
+  },
+  audienceWideTopRow: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  audienceTextCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  audienceTextColWide: {
+    width: '100%',
+  },
+  audienceTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#0B2039',
+    lineHeight: 18,
+  },
+  audienceTitleSelected: {
+    color: '#0B2039',
+  },
+  audienceDesc: {
+    fontSize: 11.5,
+    color: '#53687E',
+    lineHeight: 16,
+    marginTop: 1,
+  },
+  rowHairline: {
+    borderBottomWidth: 1,
+    borderBottomColor: '#E8F0F8',
+  },
+  itemDisabled: {
+    opacity: 0.48,
+  },
+  // ===== Sub-panel Compact (Penerima, Subjek, Jam H-1, Waktu Khusus) =====
+  subPanel: {
+    marginTop: 4,
+    backgroundColor: '#F8FBFF',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#E4EEF8',
+    padding: 12,
+    gap: 8,
+  },
+  subPanelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  subPanelTitle: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#0B2039',
+  },
+  countBadgeText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#3878B8',
+    backgroundColor: '#E5F0FC',
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  emptyPanelText: {
+    fontSize: 12,
+    color: '#53687E',
+    lineHeight: 17,
+  },
+  compactListBox: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: '#E4EEF8',
+    overflow: 'hidden',
+  },
+  recipientRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    minHeight: 46,
+  },
+  subjectOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    minHeight: 44,
+  },
+  recipientRowSelected: {
+    backgroundColor: '#F0F7FF',
+  },
+  recipientAvatar: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: '#DCEAF8',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  recipientAvatarSelected: {
+    backgroundColor: '#0B2039',
+  },
+  recipientAvatarText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#0B2039',
+  },
+  recipientAvatarTextSelected: {
+    color: '#FFFFFF',
+  },
+  recipientInfo: {
+    flex: 1,
+    minWidth: 0,
+  },
+  recipientNameLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  recipientName: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#0B2039',
+    lineHeight: 18,
+  },
+  selfBadge: {
+    backgroundColor: '#E5F0FC',
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 1.5,
+  },
+  selfBadgeText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: '#3878B8',
+  },
+  recipientRel: {
+    fontSize: 11.5,
+    color: '#53687E',
+    marginTop: 1,
+  },
+  // ===== Dropdown Subjek Pengingat =====
+  dropdownTrigger: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 13,
+    borderWidth: 1,
+    borderColor: '#DCEAF8',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 44,
+  },
+  dropdownTriggerLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+  },
+  dropdownTriggerText: {
+    flex: 1,
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: '#0B2039',
+    lineHeight: 18,
+  },
+  // ===== Inputs & Chips =====
   textInput: {
     backgroundColor: '#F5F7FA',
     borderRadius: 14,
@@ -729,12 +1557,8 @@ const styles = StyleSheet.create({
     color: '#0B2039',
   },
   notesInput: {
-    minHeight: 72,
+    minHeight: 76,
     textAlignVertical: 'top',
-  },
-  horizontalChips: {
-    gap: 8,
-    paddingVertical: 2,
   },
   wrapChips: {
     flexDirection: 'row',
@@ -755,9 +1579,6 @@ const styles = StyleSheet.create({
   chipSelected: {
     backgroundColor: '#0B2039',
     borderColor: '#0B2039',
-  },
-  chipDisabled: {
-    opacity: 0.45,
   },
   chipText: {
     fontSize: 12.5,
@@ -781,8 +1602,8 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   stepSquare: {
-    width: 38,
-    height: 38,
+    width: 40,
+    height: 40,
     borderRadius: 12,
     backgroundColor: '#EDF4FC',
     alignItems: 'center',
@@ -792,19 +1613,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
-    marginTop: 8,
   },
   smallPill: {
     backgroundColor: '#F5F7FA',
     borderRadius: 999,
-    paddingHorizontal: 11,
-    paddingVertical: 5,
+    paddingHorizontal: 12,
+    paddingVertical: 6.5,
+    borderWidth: 1,
+    borderColor: '#E4EEF8',
   },
   smallPillSelected: {
-    backgroundColor: '#DCEAF8',
+    backgroundColor: '#EDF4FC',
+    borderColor: '#3878B8',
   },
   smallPillText: {
-    fontSize: 11.5,
+    fontSize: 12,
     fontWeight: '600',
     color: '#53687E',
   },
@@ -816,8 +1639,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 8,
   },
+  frequencyRowWrap: {
+    flexWrap: 'wrap',
+  },
   frequencyChip: {
     flex: 1,
+    minHeight: 42,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: '#F5F7FA',
@@ -825,20 +1652,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#E4EEF8',
     paddingVertical: 10,
+    paddingHorizontal: 10,
   },
-  subConfigBox: {
-    marginTop: 10,
-    backgroundColor: '#F8FBFF',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#DCEAF8',
-    padding: 12,
-    gap: 8,
-  },
-  subConfigTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#0B2039',
+  frequencyChipCompact: {
+    flexGrow: 1,
+    flexBasis: '45%',
   },
   customOffsetRow: {
     flexDirection: 'row',
@@ -846,10 +1664,9 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   customOffsetInput: {
-    width: 96,
+    width: 84,
     textAlign: 'center',
     fontWeight: '700',
-    backgroundColor: '#FFFFFF',
   },
   customOffsetUnit: {
     flex: 1,
@@ -857,13 +1674,20 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#53687E',
   },
+  // ===== Footer Tetap =====
+  sheetFooter: {
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#EEF4FA',
+    backgroundColor: '#FFFFFF',
+  },
   submitButton: {
-    marginTop: 18,
     backgroundColor: '#0B2039',
     borderRadius: 16,
     paddingVertical: 14,
     alignItems: 'center',
     justifyContent: 'center',
+    minHeight: 48,
   },
   submitButtonText: {
     fontSize: 14.5,

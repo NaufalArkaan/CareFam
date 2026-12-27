@@ -8,8 +8,12 @@ import {
   DEFAULT_NOTIFICATION_OFFSETS,
   DEFAULT_USER_NOTIFICATION_PREFERENCES,
   HealthReminderCategory,
+  HealthReminderCompletion,
   HealthReminderFrequency,
   HealthReminderItem,
+  HealthReminderRecipient,
+  HealthReminderRecipientMode,
+  HealthReminderScope,
   HealthReminderStatus,
   HealthReminderSummary,
   ReminderNotificationOffsetKey,
@@ -17,13 +21,32 @@ import {
   UserNotificationPreferences,
 } from '../types/healthReminder';
 
-const REMINDERS_STORAGE_PREFIX = 'carefam_health_reminders_v1_';
+const REMINDERS_STORAGE_PREFIX = 'carefam_health_reminders_v2_';
 const PREFS_STORAGE_PREFIX = 'carefam_notif_prefs_v1_';
+
+interface DbReminderRecipientRow {
+  recipient_user_id: string;
+  recipient_member_id: string | null;
+}
+
+interface DbReminderCompletionRow {
+  user_id: string;
+  occurrence_date: string;
+  is_completed: boolean;
+  completed_at: string | null;
+}
 
 interface DbHealthReminderRow {
   id: string;
   user_id?: string | null;
+  family_id?: string | null;
   family_member_id: string | null;
+  scope?: string | null;
+  recipient_mode?: string | null;
+  subject_member_name?: string | null;
+  creator_name?: string | null;
+  timezone?: string | null;
+  schedule_version?: number | null;
   title: string;
   reminder_type: string;
   frequency: string;
@@ -42,6 +65,8 @@ interface DbHealthReminderRow {
   created_at: string;
   updated_at: string;
   family_members?: { name?: string | null } | { name?: string | null }[] | null;
+  health_reminder_recipients?: DbReminderRecipientRow[] | null;
+  health_reminder_completions?: DbReminderCompletionRow[] | null;
 }
 
 interface DbNotificationPrefsRow {
@@ -61,9 +86,16 @@ interface DbNotificationPrefsRow {
   weekly_checkin_minute: number;
   education_updates_enabled: boolean;
   medical_record_updates_enabled: boolean;
+  family_reminders_enabled?: boolean | null;
   last_checkin_date: string | null;
   sos_notifications_consent?: boolean | null;
   updated_at: string | null;
+}
+
+export interface HealthRemindersFetchResult {
+  items: HealthReminderItem[];
+  /** Bernilai true HANYA bila hasil berasal langsung dari query Supabase yang sukses */
+  isAuthoritative: boolean;
 }
 
 const reminderListeners = new Set<() => void>();
@@ -122,6 +154,18 @@ async function writeStorageAsync(key: string, value: string): Promise<void> {
   } catch {
     // Abaikan kegagalan cache lokal bila storage terbatas
   }
+}
+
+export function getDeviceTimezone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (typeof tz === 'string' && tz.trim().length > 0 && tz.length <= 64) {
+      return tz.trim();
+    }
+  } catch {
+    // Fallback aman bila Intl tidak menyediakan IANA timezone
+  }
+  return 'Asia/Jakarta';
 }
 
 export function getLocalDateString(date: Date = new Date()): string {
@@ -215,6 +259,19 @@ function normalizeFrequency(raw: string): HealthReminderFrequency {
   return 'once';
 }
 
+function normalizeScope(raw: unknown): HealthReminderScope {
+  return raw === 'family' ? 'family' : 'personal';
+}
+
+function normalizeRecipientMode(
+  raw: unknown,
+  scope: HealthReminderScope
+): HealthReminderRecipientMode {
+  if (scope === 'personal') return 'self';
+  if (raw === 'all' || raw === 'selected') return raw;
+  return 'selected';
+}
+
 function extractJoinedMemberName(
   joined: DbHealthReminderRow['family_members']
 ): string | null {
@@ -277,10 +334,79 @@ function normalizeCustomOffsetMinutes(value: unknown): number | null {
 
 function mapDbRowToReminder(
   row: DbHealthReminderRow,
-  fallbackUserId: string,
+  viewerUserId: string,
   cachedFallback?: HealthReminderItem
 ): HealthReminderItem {
-  const memberName = extractJoinedMemberName(row.family_members) ?? 'Pribadi';
+  const scope = normalizeScope(row.scope);
+  const recipientMode = normalizeRecipientMode(row.recipient_mode, scope);
+  const creatorUserId = row.user_id || viewerUserId;
+  const isCreatedByMe = creatorUserId === viewerUserId;
+
+  const recipients: HealthReminderRecipient[] = Array.isArray(
+    row.health_reminder_recipients
+  )
+    ? row.health_reminder_recipients
+        .filter((r) => typeof r?.recipient_user_id === 'string')
+        .map((r) => ({
+          recipientUserId: r.recipient_user_id,
+          recipientMemberId: r.recipient_member_id ?? null,
+        }))
+    : cachedFallback?.recipients ?? [];
+
+  const completions: HealthReminderCompletion[] = Array.isArray(
+    row.health_reminder_completions
+  )
+    ? row.health_reminder_completions
+        .filter((c) => typeof c?.user_id === 'string' && typeof c?.occurrence_date === 'string')
+        .map((c) => ({
+          userId: c.user_id,
+          occurrenceDate: c.occurrence_date,
+          isCompleted: c.is_completed === true,
+          completedAt: c.completed_at ?? null,
+        }))
+    : cachedFallback?.completions ?? [];
+
+  const isAssignedToMe =
+    scope === 'personal'
+      ? isCreatedByMe
+      : recipientMode === 'all'
+        ? true
+        : recipients.some((r) => r.recipientUserId === viewerUserId);
+
+  const frequency = normalizeFrequency(row.frequency);
+  const startDate = row.start_date || getLocalDateString();
+
+  // Hitung status penyelesaian efektif bagi pengguna yang sedang melihat
+  let effectiveIsCompleted = row.is_completed === true;
+  let effectiveCompletedAt = row.completed_at ?? null;
+  let effectiveLastCompletedDate = row.last_completed_date ?? null;
+
+  if (scope === 'family') {
+    const myDoneCompletions = completions
+      .filter((c) => c.userId === viewerUserId && c.isCompleted)
+      .sort((a, b) => b.occurrenceDate.localeCompare(a.occurrenceDate));
+
+    if (frequency === 'once') {
+      const matchOnce = myDoneCompletions.find(
+        (c) => c.occurrenceDate === startDate
+      );
+      effectiveIsCompleted = Boolean(matchOnce);
+      effectiveCompletedAt = matchOnce?.completedAt ?? null;
+      effectiveLastCompletedDate = matchOnce?.occurrenceDate ?? null;
+    } else {
+      const latest = myDoneCompletions[0] ?? null;
+      effectiveIsCompleted = false;
+      effectiveCompletedAt = latest?.completedAt ?? null;
+      effectiveLastCompletedDate = latest?.occurrenceDate ?? null;
+    }
+  }
+
+  const subjectName =
+    extractJoinedMemberName(row.family_members) ??
+    (row.subject_member_name && row.subject_member_name.trim()
+      ? row.subject_member_name.trim()
+      : null) ??
+    (scope === 'family' ? 'Keluarga' : 'Pribadi');
 
   const hasDbOffsets = Array.isArray(row.notification_offsets);
   const notificationOffsets = hasDbOffsets
@@ -306,19 +432,42 @@ function mapDbRowToReminder(
 
   return {
     id: row.id,
-    userId: row.user_id || fallbackUserId,
+    userId: creatorUserId,
+    viewerUserId,
+    scope,
+    recipientMode,
+    familyId: scope === 'family' ? (row.family_id ?? null) : null,
     familyMemberId: row.family_member_id ?? null,
-    familyMemberName: memberName,
+    familyMemberName: subjectName,
+    creatorName:
+      row.creator_name && row.creator_name.trim()
+        ? row.creator_name.trim()
+        : cachedFallback?.creatorName ?? null,
+    timezone:
+      row.timezone && row.timezone.trim()
+        ? row.timezone.trim()
+        : getDeviceTimezone(),
+    scheduleVersion:
+      typeof row.schedule_version === 'number' && row.schedule_version >= 1
+        ? row.schedule_version
+        : 1,
+    recipients,
+    completions,
+    isCreatedByMe,
+    isAssignedToMe,
+    canEdit: isCreatedByMe,
+    canDelete: isCreatedByMe,
+    canComplete: isCreatedByMe || isAssignedToMe,
     title: row.title,
     category: normalizeCategory(row.reminder_type),
-    date: row.start_date || getLocalDateString(),
+    date: startDate,
     time: normalizeTimeHHMM(row.reminder_time || '08:00'),
-    frequency: normalizeFrequency(row.frequency),
+    frequency,
     notes: row.notes ?? row.dosage ?? null,
     isActive: row.is_active !== false,
-    isCompleted: row.is_completed === true,
-    completedAt: row.completed_at ?? null,
-    lastCompletedDate: row.last_completed_date ?? null,
+    isCompleted: effectiveIsCompleted,
+    completedAt: effectiveCompletedAt,
+    lastCompletedDate: effectiveLastCompletedDate,
     notificationOffsets,
     dayBeforeHour,
     dayBeforeMinute,
@@ -348,17 +497,43 @@ async function readCachedRemindersAsync(
           typeof (item as HealthReminderItem).id === 'string' &&
           typeof (item as HealthReminderItem).title === 'string'
       )
-      .map((item) => ({
-        ...item,
-        notificationOffsets: normalizeNotificationOffsets(
-          item.notificationOffsets
-        ),
-        dayBeforeHour: clampHourValue(item.dayBeforeHour),
-        dayBeforeMinute: clampMinuteValue(item.dayBeforeMinute),
-        customOffsetMinutes: normalizeCustomOffsetMinutes(
-          item.customOffsetMinutes
-        ),
-      }));
+      .map((item) => {
+        const scope = normalizeScope(item.scope);
+        const recipientMode = normalizeRecipientMode(item.recipientMode, scope);
+        const isCreatedByMe = item.userId === userId;
+        const recipients = Array.isArray(item.recipients) ? item.recipients : [];
+        const isAssignedToMe =
+          scope === 'personal'
+            ? isCreatedByMe
+            : recipientMode === 'all'
+              ? true
+              : recipients.some((r) => r.recipientUserId === userId);
+        return {
+          ...item,
+          viewerUserId: userId,
+          scope,
+          recipientMode,
+          familyId: scope === 'family' ? (item.familyId ?? null) : null,
+          creatorName: item.creatorName ?? null,
+          timezone: item.timezone || getDeviceTimezone(),
+          scheduleVersion: item.scheduleVersion || 1,
+          recipients,
+          completions: Array.isArray(item.completions) ? item.completions : [],
+          isCreatedByMe,
+          isAssignedToMe,
+          canEdit: isCreatedByMe,
+          canDelete: isCreatedByMe,
+          canComplete: isCreatedByMe || isAssignedToMe,
+          notificationOffsets: normalizeNotificationOffsets(
+            item.notificationOffsets
+          ),
+          dayBeforeHour: clampHourValue(item.dayBeforeHour),
+          dayBeforeMinute: clampMinuteValue(item.dayBeforeMinute),
+          customOffsetMinutes: normalizeCustomOffsetMinutes(
+            item.customOffsetMinutes
+          ),
+        };
+      });
   } catch {
     return [];
   }
@@ -378,14 +553,40 @@ function isSchemaFallbackError(error: unknown): boolean {
   const msg = (errObj.message ?? '').toLowerCase();
   return (
     code === '42703' ||
+    code === '42P01' ||
+    code === '42883' ||
+    code === 'PGRST200' ||
+    code === 'PGRST202' ||
     code === 'PGRST204' ||
     code === 'PGRST205' ||
-    code === '23514' ||
-    code === '23502' ||
     msg.includes('does not exist') ||
-    msg.includes('column') ||
-    msg.includes('schema cache')
+    msg.includes('schema cache') ||
+    msg.includes('could not find a relationship')
   );
+}
+
+/**
+ * Memicu Edge Function `send-health-reminder-push` secara aman untuk event perubahan
+ * pengingat keluarga (created / updated / cancelled). Tidak pernah melempar crash fatal
+ * agar penyimpanan utama tetap lancar walau push sementara terkendala.
+ */
+async function notifyFamilyReminderChangeAsync(params: {
+  reminderId: string;
+  eventType: 'reminder_created' | 'reminder_updated' | 'reminder_cancelled';
+  previousRecipientUserIds?: string[];
+}): Promise<void> {
+  try {
+    await supabase.functions.invoke('send-health-reminder-push', {
+      body: {
+        action: 'notify_change',
+        reminderId: params.reminderId,
+        eventType: params.eventType,
+        previousRecipientUserIds: params.previousRecipientUserIds ?? [],
+      },
+    });
+  } catch {
+    // Non-blocking: Edge Function mungkin belum di-deploy selama masa transisi
+  }
 }
 
 /**
@@ -522,22 +723,21 @@ export function getTodayUpcomingReminders(
 }
 
 /**
- * Memeriksa apakah masih ada pengingat aktif hari ini yang belum diselesaikan (untuk Evening Reminder).
+ * Memeriksa apakah masih ada pengingat aktif hari ini milik/ditujukan ke pengguna yang belum selesai.
  */
 export function hasUnfinishedRemindersToday(
   items: readonly HealthReminderItem[],
   now: Date = new Date()
 ): boolean {
-  const todayList = getTodayUpcomingReminders(items, 50, now);
+  const relevantForMe = items.filter(
+    (item) => item.scope === 'personal' || item.isAssignedToMe
+  );
+  const todayList = getTodayUpcomingReminders(relevantForMe, 50, now);
   return todayList.some(
     ({ status }) => status === 'upcoming' || status === 'missed'
   );
 }
 
-/**
- * Memeriksa apakah suatu pengingat muncul pada tanggal lokal tertentu (YYYY-MM-DD)
- * untuk tampilan Kalender Kesehatan (mendukung sekali, harian, dan mingguan).
- */
 export function doesReminderOccurOnDate(
   item: HealthReminderItem,
   dateStr: string
@@ -558,13 +758,9 @@ export function doesReminderOccurOnDate(
     return true;
   }
 
-  // Weekly: hari dalam pekan cocok sejak start_date
   return start.getDay() === target.getDay();
 }
 
-/**
- * Menghitung status pengingat pada konteks tanggal kalender tertentu.
- */
 export function computeReminderStatusForDate(
   item: HealthReminderItem,
   dateStr: string,
@@ -581,43 +777,74 @@ export function computeReminderStatusForDate(
     return dateStr < todayStr ? 'missed' : 'upcoming';
   }
 
-  if (item.lastCompletedDate === dateStr) {
+  const viewerId = item.viewerUserId || item.userId;
+  const completedOnDate =
+    item.lastCompletedDate === dateStr ||
+    item.completions.some(
+      (c) => c.userId === viewerId && c.occurrenceDate === dateStr && c.isCompleted
+    );
+
+  if (completedOnDate) {
     return 'completed';
   }
 
   return dateStr < todayStr ? 'missed' : 'upcoming';
 }
 
-export async function getUserHealthReminders(
+const REMINDER_SELECT_V2 =
+  '*, family_members(name), health_reminder_recipients(recipient_user_id, recipient_member_id), health_reminder_completions(user_id, occurrence_date, is_completed, completed_at)';
+const REMINDER_SELECT_LEGACY = '*, family_members(name)';
+
+/**
+ * Mengambil seluruh pengingat yang sah bagi pengguna beserta penanda `isAuthoritative`
+ * agar pembersihan orphan local notification HANYA berjalan bila query server sukses.
+ */
+export async function getUserHealthRemindersWithMeta(
   userId: string
-): Promise<HealthReminderItem[]> {
-  if (!userId.trim()) return [];
+): Promise<HealthRemindersFetchResult> {
+  if (!userId.trim()) {
+    return { items: [], isAuthoritative: false };
+  }
 
   const cachedList = await readCachedRemindersAsync(userId);
   const cachedById = new Map(cachedList.map((item) => [item.id, item]));
 
   try {
-    const { data, error } = await supabase
+    let queryRes = await supabase
       .from('health_reminders')
-      .select('*, family_members(name)')
+      .select(REMINDER_SELECT_V2)
       .order('start_date', { ascending: true })
       .order('reminder_time', { ascending: true });
 
-    if (error) {
-      if (isSchemaFallbackError(error)) {
-        return cachedList;
-      }
-      throw error;
+    // Kompatibilitas transisi bila Migration 20 belum dijalankan di Supabase
+    if (queryRes.error && isSchemaFallbackError(queryRes.error)) {
+      queryRes = await supabase
+        .from('health_reminders')
+        .select(REMINDER_SELECT_LEGACY)
+        .eq('user_id', userId)
+        .order('start_date', { ascending: true })
+        .order('reminder_time', { ascending: true });
     }
 
-    const mapped = ((data as DbHealthReminderRow[] | null) ?? []).map((row) =>
-      mapDbRowToReminder(row, userId, cachedById.get(row.id))
+    if (queryRes.error) {
+      return { items: cachedList, isAuthoritative: false };
+    }
+
+    const mapped = ((queryRes.data as DbHealthReminderRow[] | null) ?? []).map(
+      (row) => mapDbRowToReminder(row, userId, cachedById.get(row.id))
     );
     await writeCachedRemindersAsync(userId, mapped);
-    return mapped;
+    return { items: mapped, isAuthoritative: true };
   } catch {
-    return cachedList;
+    return { items: cachedList, isAuthoritative: false };
   }
+}
+
+export async function getUserHealthReminders(
+  userId: string
+): Promise<HealthReminderItem[]> {
+  const res = await getUserHealthRemindersWithMeta(userId);
+  return res.items;
 }
 
 export async function createHealthReminder(
@@ -632,6 +859,37 @@ export async function createHealthReminder(
     throw new Error('Nama pengingat wajib diisi.');
   }
 
+  const scope: HealthReminderScope = input.scope === 'family' ? 'family' : 'personal';
+  const recipientMode: HealthReminderRecipientMode =
+    scope === 'family'
+      ? input.recipientMode === 'all'
+        ? 'all'
+        : 'selected'
+      : 'self';
+  const familyId = scope === 'family' ? (input.familyId?.trim() || null) : null;
+
+  const uniqueRecipientUserIds =
+    scope === 'family' && recipientMode === 'selected'
+      ? Array.from(
+          new Set(
+            (input.recipientUserIds ?? [])
+              .map((id) => id.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+
+  if (scope === 'family' && !familyId) {
+    throw new Error(
+      'Pengingat keluarga memerlukan grup keluarga aktif. Gabung atau buat grup keluarga terlebih dahulu.'
+    );
+  }
+  if (scope === 'family' && recipientMode === 'selected' && uniqueRecipientUserIds.length === 0) {
+    throw new Error(
+      'Pilih minimal satu anggota keluarga penerima untuk pengingat ini.'
+    );
+  }
+
   const normalizedTime = normalizeTimeHHMM(input.time);
   const cleanDate = parseLocalDate(input.date) ? input.date : getLocalDateString();
   const cleanNotes = input.notes?.trim() ? input.notes.trim() : null;
@@ -641,9 +899,11 @@ export async function createHealthReminder(
   const customOffsetMinutes = offsets.includes('custom')
     ? normalizeCustomOffsetMinutes(input.customOffsetMinutes)
     : null;
+  const timezone = input.timezone?.trim() || getDeviceTimezone();
+  const subjectName = input.familyMemberName?.trim() || (scope === 'family' ? 'Keluarga' : 'Pribadi');
   const nowIso = new Date().toISOString();
 
-  const basePayload = {
+  const legacyBasePayload = {
     user_id: userId,
     family_member_id: input.familyMemberId || null,
     title: cleanTitle,
@@ -658,19 +918,42 @@ export async function createHealthReminder(
     last_completed_date: null,
   };
 
-  const extendedPayload = {
-    ...basePayload,
+  const migration08Payload = {
+    ...legacyBasePayload,
     notification_offsets: offsets,
     day_before_hour: dayBeforeHour,
     day_before_minute: dayBeforeMinute,
     custom_offset_minutes: customOffsetMinutes,
   };
 
+  const v2Payload = {
+    ...migration08Payload,
+    scope,
+    recipient_mode: recipientMode,
+    family_id: familyId,
+    subject_member_name: subjectName.slice(0, 120),
+    timezone,
+  };
+
   const buildLocalFallback = (): HealthReminderItem => ({
     id: generateLocalId(),
     userId,
+    viewerUserId: userId,
+    scope: 'personal',
+    recipientMode: 'self',
+    familyId: null,
     familyMemberId: input.familyMemberId || null,
-    familyMemberName: input.familyMemberName || 'Pribadi',
+    familyMemberName: subjectName,
+    creatorName: null,
+    timezone,
+    scheduleVersion: 1,
+    recipients: [],
+    completions: [],
+    isCreatedByMe: true,
+    isAssignedToMe: true,
+    canEdit: true,
+    canDelete: true,
+    canComplete: true,
     title: cleanTitle,
     category: input.category,
     date: cleanDate,
@@ -692,53 +975,106 @@ export async function createHealthReminder(
   try {
     let insertRes = await supabase
       .from('health_reminders')
-      .insert([extendedPayload])
-      .select('*, family_members(name)')
+      .insert([v2Payload])
+      .select(REMINDER_SELECT_V2)
       .single();
 
-    // Bila kolom migration 08 belum tersedia, coba simpan kolom dasar migration 07 + pertahankan offset di cache lokal
     if (insertRes.error && isSchemaFallbackError(insertRes.error)) {
-      insertRes = await supabase
-        .from('health_reminders')
-        .insert([basePayload])
-        .select('*, family_members(name)')
-        .single();
-    }
-
-    if (insertRes.error) {
-      if (!isSchemaFallbackError(insertRes.error)) {
+      if (scope === 'family') {
         throw new Error(
-          insertRes.error.message || 'Gagal menyimpan pengingat ke server.'
+          'Fitur pengingat keluarga memerlukan Migration 20 pada database Supabase terlebih dahulu.'
         );
       }
 
-      const localItem = buildLocalFallback();
-      const existing = await readCachedRemindersAsync(userId);
-      await writeCachedRemindersAsync(userId, [localItem, ...existing]);
-      notifyHealthReminderSubscribers();
-      return localItem;
+      insertRes = await supabase
+        .from('health_reminders')
+        .insert([migration08Payload])
+        .select(REMINDER_SELECT_LEGACY)
+        .single();
+
+      if (insertRes.error && isSchemaFallbackError(insertRes.error)) {
+        insertRes = await supabase
+          .from('health_reminders')
+          .insert([legacyBasePayload])
+          .select(REMINDER_SELECT_LEGACY)
+          .single();
+      }
+    }
+
+    if (insertRes.error) {
+      if (scope === 'personal' && isSchemaFallbackError(insertRes.error)) {
+        const localItem = buildLocalFallback();
+        const existing = await readCachedRemindersAsync(userId);
+        await writeCachedRemindersAsync(userId, [localItem, ...existing]);
+        notifyHealthReminderSubscribers();
+        return localItem;
+      }
+      throw new Error(
+        insertRes.error.message || 'Gagal menyimpan pengingat ke server.'
+      );
+    }
+
+    const insertedId = (insertRes.data as DbHealthReminderRow).id;
+
+    // Simpan daftar penerima eksplisit untuk scope = 'family' & recipientMode = 'selected'
+    let savedRecipients: HealthReminderRecipient[] = [];
+    if (scope === 'family' && recipientMode === 'selected') {
+      const recipientRows = uniqueRecipientUserIds.map((rUid) => ({
+        reminder_id: insertedId,
+        recipient_user_id: rUid,
+        recipient_member_id: input.recipientMemberIdByUserId?.[rUid] ?? null,
+      }));
+
+      const { error: recErr } = await supabase
+        .from('health_reminder_recipients')
+        .insert(recipientRows);
+
+      if (recErr) {
+        // Rollback baris pengingat agar tidak meninggalkan pengingat keluarga tanpa penerima
+        await supabase.from('health_reminders').delete().eq('id', insertedId);
+        throw new Error(
+          recErr.message || 'Gagal menyimpan daftar penerima pengingat keluarga.'
+        );
+      }
+
+      savedRecipients = recipientRows.map((r) => ({
+        recipientUserId: r.recipient_user_id,
+        recipientMemberId: r.recipient_member_id,
+      }));
     }
 
     const created = mapDbRowToReminder(
-      insertRes.data as DbHealthReminderRow,
+      {
+        ...(insertRes.data as DbHealthReminderRow),
+        health_reminder_recipients: savedRecipients.map((r) => ({
+          recipient_user_id: r.recipientUserId,
+          recipient_member_id: r.recipientMemberId,
+        })),
+      },
       userId
     );
     created.notificationOffsets = offsets;
     created.dayBeforeHour = dayBeforeHour;
     created.dayBeforeMinute = dayBeforeMinute;
     created.customOffsetMinutes = customOffsetMinutes;
-    if (!created.familyMemberName || created.familyMemberName === 'Pribadi') {
-      created.familyMemberName = input.familyMemberName || 'Pribadi';
-    }
+
     const existing = await readCachedRemindersAsync(userId);
     await writeCachedRemindersAsync(userId, [
       created,
       ...existing.filter((item) => item.id !== created.id),
     ]);
     notifyHealthReminderSubscribers();
+
+    if (created.scope === 'family' && created.isActive) {
+      void notifyFamilyReminderChangeAsync({
+        reminderId: created.id,
+        eventType: 'reminder_created',
+      });
+    }
+
     return created;
   } catch (err: unknown) {
-    if (isSchemaFallbackError(err)) {
+    if (scope === 'personal' && isSchemaFallbackError(err)) {
       const localItem = buildLocalFallback();
       const existing = await readCachedRemindersAsync(userId);
       await writeCachedRemindersAsync(userId, [localItem, ...existing]);
@@ -761,10 +1097,52 @@ export async function updateHealthReminder(
   const cached = await readCachedRemindersAsync(userId);
   const current = cached.find((item) => item.id === id);
 
+  if (current && !current.isCreatedByMe) {
+    throw new Error('Hanya pembuat pengingat yang dapat mengubah jadwal ini.');
+  }
+
   const nextTitle =
     input.title !== undefined ? input.title.trim() : current?.title ?? '';
   if (!nextTitle) {
     throw new Error('Nama pengingat wajib diisi.');
+  }
+
+  const nextScope: HealthReminderScope =
+    input.scope ?? current?.scope ?? 'personal';
+  const nextRecipientMode: HealthReminderRecipientMode =
+    nextScope === 'family'
+      ? (input.recipientMode ??
+          (current?.recipientMode === 'all' ? 'all' : 'selected'))
+      : 'self';
+  const nextFamilyId =
+    nextScope === 'family'
+      ? (input.familyId !== undefined ? input.familyId : current?.familyId ?? null)
+      : null;
+
+  const nextRecipientUserIds =
+    nextScope === 'family' && nextRecipientMode === 'selected'
+      ? Array.from(
+          new Set(
+            (
+              input.recipientUserIds ??
+              current?.recipients.map((r) => r.recipientUserId) ??
+              []
+            )
+              .map((rid) => rid.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+
+  if (nextScope === 'family' && !nextFamilyId) {
+    throw new Error('Pengingat keluarga wajib terhubung ke grup keluarga aktif.');
+  }
+  if (
+    nextScope === 'family' &&
+    nextRecipientMode === 'selected' &&
+    nextRecipientUserIds.length === 0
+  ) {
+    throw new Error('Pilih minimal satu anggota keluarga penerima.');
   }
 
   const nextDate =
@@ -788,7 +1166,7 @@ export async function updateHealthReminder(
   const nextMemberName =
     input.familyMemberName !== undefined
       ? input.familyMemberName
-      : current?.familyMemberName ?? 'Pribadi';
+      : current?.familyMemberName ?? (nextScope === 'family' ? 'Keluarga' : 'Pribadi');
   const nextActive =
     input.isActive !== undefined ? input.isActive : current?.isActive ?? true;
   const nextOffsets =
@@ -808,8 +1186,12 @@ export async function updateHealthReminder(
       ? normalizeCustomOffsetMinutes(input.customOffsetMinutes)
       : current?.customOffsetMinutes ?? null
     : null;
-
+  const nextTimezone = input.timezone?.trim() || current?.timezone || getDeviceTimezone();
   const nowIso = new Date().toISOString();
+
+  const previousRecipientUserIds =
+    current?.recipients.map((r) => r.recipientUserId) ?? [];
+  const wasFamilyActive = current?.scope === 'family' && current?.isActive === true;
 
   if (!id.startsWith('local-rem-')) {
     try {
@@ -825,7 +1207,7 @@ export async function updateHealthReminder(
         updated_at: nowIso,
       };
 
-      const extendedUpdate = {
+      const migration08Update = {
         ...baseUpdate,
         notification_offsets: nextOffsets,
         day_before_hour: nextDayBeforeHour,
@@ -833,25 +1215,103 @@ export async function updateHealthReminder(
         custom_offset_minutes: nextCustomOffsetMinutes,
       };
 
+      const v2Update = {
+        ...migration08Update,
+        scope: nextScope,
+        recipient_mode: nextRecipientMode,
+        family_id: nextFamilyId,
+        subject_member_name: nextMemberName.slice(0, 120),
+        timezone: nextTimezone,
+      };
+
       let updateRes = await supabase
         .from('health_reminders')
-        .update(extendedUpdate)
+        .update(v2Update)
         .eq('id', id)
-        .select('*, family_members(name)')
+        .select(REMINDER_SELECT_V2)
         .single();
 
+      let usedV2Schema = !updateRes.error;
+
       if (updateRes.error && isSchemaFallbackError(updateRes.error)) {
+        if (nextScope === 'family') {
+          throw new Error(
+            'Pembaruan pengingat keluarga memerlukan Migration 20 pada database Supabase.'
+          );
+        }
         updateRes = await supabase
           .from('health_reminders')
-          .update(baseUpdate)
+          .update(migration08Update)
           .eq('id', id)
-          .select('*, family_members(name)')
+          .select(REMINDER_SELECT_LEGACY)
           .single();
+
+        if (updateRes.error && isSchemaFallbackError(updateRes.error)) {
+          updateRes = await supabase
+            .from('health_reminders')
+            .update(baseUpdate)
+            .eq('id', id)
+            .select(REMINDER_SELECT_LEGACY)
+            .single();
+        }
       }
 
-      if (!updateRes.error && updateRes.data) {
+      if (updateRes.error || !updateRes.data) {
+        if (updateRes.error && !isSchemaFallbackError(updateRes.error)) {
+          throw new Error(
+            updateRes.error.message || 'Gagal memperbarui pengingat.'
+          );
+        }
+      } else {
+        let syncedRecipients: DbReminderRecipientRow[] =
+          (updateRes.data as DbHealthReminderRow).health_reminder_recipients ?? [];
+
+        // Sinkronkan tabel health_reminder_recipients bila Migration 20 aktif
+        if (usedV2Schema) {
+          if (nextScope === 'family' && nextRecipientMode === 'selected') {
+            if (input.recipientUserIds !== undefined || current?.recipientMode !== 'selected') {
+              await supabase
+                .from('health_reminder_recipients')
+                .delete()
+                .eq('reminder_id', id);
+
+              const rowsToInsert = nextRecipientUserIds.map((rUid) => ({
+                reminder_id: id,
+                recipient_user_id: rUid,
+                recipient_member_id:
+                  input.recipientMemberIdByUserId?.[rUid] ??
+                  current?.recipients.find((r) => r.recipientUserId === rUid)
+                    ?.recipientMemberId ??
+                  null,
+              }));
+
+              const { error: recErr } = await supabase
+                .from('health_reminder_recipients')
+                .insert(rowsToInsert);
+              if (recErr) {
+                throw new Error(
+                  recErr.message || 'Gagal memperbarui daftar penerima pengingat.'
+                );
+              }
+              syncedRecipients = rowsToInsert.map((r) => ({
+                recipient_user_id: r.recipient_user_id,
+                recipient_member_id: r.recipient_member_id,
+              }));
+            }
+          } else {
+            await supabase
+              .from('health_reminder_recipients')
+              .delete()
+              .eq('reminder_id', id);
+            syncedRecipients = [];
+          }
+        }
+
         const updated = mapDbRowToReminder(
-          updateRes.data as DbHealthReminderRow,
+          {
+            ...(updateRes.data as DbHealthReminderRow),
+            health_reminder_recipients: syncedRecipients,
+          },
           userId
         );
         updated.familyMemberName = nextMemberName;
@@ -859,16 +1319,27 @@ export async function updateHealthReminder(
         updated.dayBeforeHour = nextDayBeforeHour;
         updated.dayBeforeMinute = nextDayBeforeMinute;
         updated.customOffsetMinutes = nextCustomOffsetMinutes;
+
         const nextList = cached.map((item) => (item.id === id ? updated : item));
         await writeCachedRemindersAsync(userId, nextList);
         notifyHealthReminderSubscribers();
-        return updated;
-      }
 
-      if (updateRes.error && !isSchemaFallbackError(updateRes.error)) {
-        throw new Error(
-          updateRes.error.message || 'Gagal memperbarui pengingat.'
-        );
+        if (updated.scope === 'family') {
+          if (wasFamilyActive && !updated.isActive) {
+            void notifyFamilyReminderChangeAsync({
+              reminderId: updated.id,
+              eventType: 'reminder_cancelled',
+              previousRecipientUserIds,
+            });
+          } else if (updated.isActive) {
+            void notifyFamilyReminderChangeAsync({
+              reminderId: updated.id,
+              eventType: 'reminder_updated',
+            });
+          }
+        }
+
+        return updated;
       }
     } catch (err: unknown) {
       if (!isSchemaFallbackError(err)) {
@@ -880,8 +1351,22 @@ export async function updateHealthReminder(
   const updatedLocal: HealthReminderItem = {
     id,
     userId,
+    viewerUserId: userId,
+    scope: 'personal',
+    recipientMode: 'self',
+    familyId: null,
     familyMemberId: nextMemberId,
     familyMemberName: nextMemberName,
+    creatorName: current?.creatorName ?? null,
+    timezone: nextTimezone,
+    scheduleVersion: (current?.scheduleVersion ?? 1) + 1,
+    recipients: [],
+    completions: current?.completions ?? [],
+    isCreatedByMe: true,
+    isAssignedToMe: true,
+    canEdit: true,
+    canDelete: true,
+    canComplete: true,
     title: nextTitle,
     category: nextCategory,
     date: nextDate,
@@ -912,42 +1397,82 @@ export async function toggleHealthReminderCompleted(
   userId: string,
   item: HealthReminderItem
 ): Promise<HealthReminderItem> {
+  if (!item.canComplete) {
+    throw new Error('Anda tidak memiliki izin untuk menandai pengingat ini.');
+  }
+
   const todayStr = getLocalDateString();
+  const targetOccurrenceDate = item.frequency === 'once' ? item.date : todayStr;
   const currentlyCompleted = computeHealthReminderStatus(item) === 'completed';
   const nextCompleted = !currentlyCompleted;
   const nowIso = new Date().toISOString();
 
-  const nextLastCompletedDate = nextCompleted ? todayStr : null;
-  const nextCompletedAt = nextCompleted ? nowIso : null;
-  const nextIsCompleted = item.frequency === 'once' ? nextCompleted : false;
+  let finalCompleted = nextCompleted;
+  let finalCompletedAt: string | null = nextCompleted ? nowIso : null;
+  let finalOccurrenceDate = targetOccurrenceDate;
 
   if (!item.id.startsWith('local-rem-')) {
-    try {
-      const { error } = await supabase
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'toggle_health_reminder_completion',
+      {
+        p_reminder_id: item.id,
+        p_occurrence_date: targetOccurrenceDate,
+      }
+    );
+
+    if (!rpcError && Array.isArray(rpcData) && rpcData.length > 0) {
+      const row = rpcData[0] as {
+        occurrence_date?: string;
+        is_completed?: boolean;
+        completed_at?: string | null;
+      };
+      finalCompleted = row.is_completed === true;
+      finalCompletedAt = row.completed_at ?? null;
+      finalOccurrenceDate = row.occurrence_date || targetOccurrenceDate;
+    } else if (rpcError && isSchemaFallbackError(rpcError)) {
+      // Fallback hanya untuk pengingat pribadi bila Migration 20 belum diterapkan
+      if (item.scope === 'family') {
+        throw new Error(
+          'Penyelesaian pengingat keluarga memerlukan Migration 20 di Supabase.'
+        );
+      }
+      const { error: updErr } = await supabase
         .from('health_reminders')
         .update({
-          is_completed: nextIsCompleted,
-          completed_at: nextCompletedAt,
-          last_completed_date: nextLastCompletedDate,
+          is_completed: item.frequency === 'once' ? nextCompleted : false,
+          completed_at: nextCompleted ? nowIso : null,
+          last_completed_date: nextCompleted ? todayStr : null,
           updated_at: nowIso,
         })
         .eq('id', item.id);
 
-      if (error && !isSchemaFallbackError(error)) {
-        throw new Error(error.message || 'Gagal memperbarui status selesai.');
+      if (updErr && !isSchemaFallbackError(updErr)) {
+        throw new Error(updErr.message || 'Gagal memperbarui status selesai.');
       }
-    } catch (err: unknown) {
-      if (!isSchemaFallbackError(err)) {
-        throw err;
-      }
+    } else if (rpcError) {
+      throw new Error(rpcError.message || 'Gagal memperbarui status selesai.');
     }
   }
 
+  const nextCompletions: HealthReminderCompletion[] = [
+    ...item.completions.filter(
+      (c) =>
+        !(c.userId === userId && c.occurrenceDate === finalOccurrenceDate)
+    ),
+    {
+      userId,
+      occurrenceDate: finalOccurrenceDate,
+      isCompleted: finalCompleted,
+      completedAt: finalCompletedAt,
+    },
+  ];
+
   const updated: HealthReminderItem = {
     ...item,
-    isCompleted: nextIsCompleted,
-    completedAt: nextCompletedAt,
-    lastCompletedDate: nextLastCompletedDate,
+    completions: nextCompletions,
+    isCompleted: item.frequency === 'once' ? finalCompleted : false,
+    completedAt: finalCompletedAt,
+    lastCompletedDate: finalCompleted ? finalOccurrenceDate : null,
     updatedAt: nowIso,
   };
 
@@ -962,9 +1487,26 @@ export async function toggleHealthReminderCompleted(
 
 export async function deleteHealthReminder(
   userId: string,
-  id: string
+  id: string,
+  itemHint?: HealthReminderItem | null
 ): Promise<void> {
+  const cached = await readCachedRemindersAsync(userId);
+  const target = itemHint ?? cached.find((item) => item.id === id) ?? null;
+
+  if (target && !target.isCreatedByMe) {
+    throw new Error('Hanya pembuat pengingat yang dapat menghapus jadwal ini.');
+  }
+
   if (!id.startsWith('local-rem-')) {
+    // Kirim pemberitahuan pembatalan SEBELUM baris dihapus agar server dapat memvalidasi pemilik & penerima
+    if (target && target.scope === 'family' && target.isActive) {
+      await notifyFamilyReminderChangeAsync({
+        reminderId: id,
+        eventType: 'reminder_cancelled',
+        previousRecipientUserIds: target.recipients.map((r) => r.recipientUserId),
+      });
+    }
+
     try {
       const { error } = await supabase
         .from('health_reminders')
@@ -981,12 +1523,66 @@ export async function deleteHealthReminder(
     }
   }
 
-  const cached = await readCachedRemindersAsync(userId);
   await writeCachedRemindersAsync(
     userId,
     cached.filter((item) => item.id !== id)
   );
   notifyHealthReminderSubscribers();
+}
+
+/**
+ * Berlangganan pembaruan Supabase Realtime untuk pengingat kesehatan (foreground sync).
+ * Menggunakan debounce agar perubahan beruntun tidak memicu race condition.
+ */
+export function subscribeHealthRemindersRealtime(
+  userId: string,
+  onChange: () => void
+): () => void {
+  if (!userId.trim()) {
+    return () => {};
+  }
+
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let isDisposed = false;
+
+  const scheduleNotify = () => {
+    if (isDisposed) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      if (!isDisposed) {
+        onChange();
+      }
+    }, 350);
+  };
+
+  const channelName = `carefam-health-reminders-${sanitizeScope(userId)}-${Date.now()}`;
+  const channel = supabase
+    .channel(channelName)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'health_reminders' },
+      scheduleNotify
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'health_reminder_recipients' },
+      scheduleNotify
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'health_reminder_completions' },
+      scheduleNotify
+    )
+    .subscribe();
+
+  return () => {
+    isDisposed = true;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    void supabase.removeChannel(channel);
+  };
 }
 
 // =============================================================================
@@ -1012,6 +1608,7 @@ function mapDbPrefsToClient(
     weeklyCheckinMinute: row.weekly_checkin_minute,
     educationUpdatesEnabled: row.education_updates_enabled,
     medicalRecordUpdatesEnabled: row.medical_record_updates_enabled,
+    familyRemindersEnabled: row.family_reminders_enabled !== false,
     lastCheckinDate: row.last_checkin_date,
     sosNotificationsConsent: row.sos_notifications_consent === true,
     updatedAt: row.updated_at,
@@ -1074,31 +1671,41 @@ export async function saveUserNotificationPreferences(
 
   if (userId.trim()) {
     try {
-      await supabase.from('user_notification_preferences').upsert(
-        {
-          user_id: userId,
-          morning_checkin_enabled: updated.morningCheckinEnabled,
-          morning_checkin_hour: updated.morningCheckinHour,
-          morning_checkin_minute: updated.morningCheckinMinute,
-          daily_check_enabled: updated.dailyCheckEnabled,
-          daily_check_hour: updated.dailyCheckHour,
-          daily_check_minute: updated.dailyCheckMinute,
-          evening_reminder_enabled: updated.eveningReminderEnabled,
-          evening_reminder_hour: updated.eveningReminderHour,
-          evening_reminder_minute: updated.eveningReminderMinute,
-          weekly_checkin_enabled: updated.weeklyCheckinEnabled,
-          weekly_checkin_weekday: updated.weeklyCheckinWeekday,
-          weekly_checkin_hour: updated.weeklyCheckinHour,
-          weekly_checkin_minute: updated.weeklyCheckinMinute,
-          education_updates_enabled: updated.educationUpdatesEnabled,
-          medical_record_updates_enabled: updated.medicalRecordUpdatesEnabled,
-          last_checkin_date: updated.lastCheckinDate,
-          updated_at: updated.updatedAt,
-        },
-        { onConflict: 'user_id' }
-      );
+      const payload = {
+        user_id: userId,
+        morning_checkin_enabled: updated.morningCheckinEnabled,
+        morning_checkin_hour: updated.morningCheckinHour,
+        morning_checkin_minute: updated.morningCheckinMinute,
+        daily_check_enabled: updated.dailyCheckEnabled,
+        daily_check_hour: updated.dailyCheckHour,
+        daily_check_minute: updated.dailyCheckMinute,
+        evening_reminder_enabled: updated.eveningReminderEnabled,
+        evening_reminder_hour: updated.eveningReminderHour,
+        evening_reminder_minute: updated.eveningReminderMinute,
+        weekly_checkin_enabled: updated.weeklyCheckinEnabled,
+        weekly_checkin_weekday: updated.weeklyCheckinWeekday,
+        weekly_checkin_hour: updated.weeklyCheckinHour,
+        weekly_checkin_minute: updated.weeklyCheckinMinute,
+        education_updates_enabled: updated.educationUpdatesEnabled,
+        medical_record_updates_enabled: updated.medicalRecordUpdatesEnabled,
+        family_reminders_enabled: updated.familyRemindersEnabled,
+        last_checkin_date: updated.lastCheckinDate,
+        updated_at: updated.updatedAt,
+      };
+
+      const res = await supabase
+        .from('user_notification_preferences')
+        .upsert(payload, { onConflict: 'user_id' });
+
+      // Fallback bila kolom family_reminders_enabled (Migration 20) belum dijalankan
+      if (res.error && isSchemaFallbackError(res.error)) {
+        const { family_reminders_enabled: _ignored, ...legacyPayload } = payload;
+        await supabase
+          .from('user_notification_preferences')
+          .upsert(legacyPayload, { onConflict: 'user_id' });
+      }
     } catch {
-      // Cache lokal tetap tersimpan bila tabel belum dibuat di Supabase
+      // Cache lokal tetap tersimpan bila offline
     }
   }
 

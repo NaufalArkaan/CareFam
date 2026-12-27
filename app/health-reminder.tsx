@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -19,7 +19,12 @@ import { getFloatingNavBottomPadding } from '../components/navigation/FloatingBo
 import { HealthCalendarView } from '../components/reminders/HealthCalendarView';
 import { ReminderFormSheet } from '../components/reminders/ReminderFormSheet';
 import { useAuth } from '../context/AuthContext';
-import { getFamilyMembers } from '../services/familyService';
+import {
+  FamilyGroupSummary,
+  getFamilyMembers,
+  getMyFamilyGroups,
+  subscribeFamilyMembershipChanged,
+} from '../services/familyService';
 import {
   computeHealthReminderStatus,
   createHealthReminder,
@@ -27,9 +32,10 @@ import {
   formatShortIndonesianDate,
   getHealthReminderSummary,
   getLocalDateString,
-  getUserHealthReminders,
+  getUserHealthRemindersWithMeta,
   loadUserNotificationPreferences,
   recordDailyHealthCheckin,
+  subscribeHealthRemindersRealtime,
   toggleHealthReminderCompleted,
   updateHealthReminder,
 } from '../services/healthReminderService';
@@ -50,6 +56,7 @@ import {
   formatOffsetLabel,
   getReminderCategoryMeta,
   getReminderFrequencyLabel,
+  HealthReminderAudienceFilter,
   HealthReminderFilter,
   HealthReminderItem,
   HealthReminderStatus,
@@ -70,6 +77,42 @@ const FILTER_OPTIONS: ReadonlyArray<{
   { key: 'completed', label: 'Selesai' },
   { key: 'missed', label: 'Terlewat' },
 ];
+
+const AUDIENCE_FILTER_OPTIONS: ReadonlyArray<{
+  key: HealthReminderAudienceFilter;
+  label: string;
+}> = [
+  { key: 'all', label: 'Semua' },
+  { key: 'personal', label: 'Pribadi' },
+  { key: 'family', label: 'Keluarga' },
+  { key: 'assigned_to_me', label: 'Untuk Saya' },
+];
+
+function getAudienceBadge(item: HealthReminderItem): {
+  label: string;
+  bg: string;
+  color: string;
+} {
+  if (item.scope === 'personal') {
+    return {
+      label: 'Pribadi',
+      bg: '#F1F5F9',
+      color: '#475569',
+    };
+  }
+  if (item.isAssignedToMe) {
+    return {
+      label: 'Untuk Saya',
+      bg: '#E0F2FE',
+      color: '#0369A1',
+    };
+  }
+  return {
+    label: 'Keluarga',
+    bg: '#EDF4FC',
+    color: '#3878B8',
+  };
+}
 
 function getStatusBadgeStyle(status: HealthReminderStatus): {
   label: string;
@@ -99,6 +142,7 @@ function getStatusBadgeStyle(status: HealthReminderStatus): {
 
 export default function HealthReminderScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ reminderId?: string }>();
   const insets = useSafeAreaInsets();
   const { user } = useAuth();
   const activeUserId = user?.id ?? '';
@@ -109,6 +153,7 @@ export default function HealthReminderScreen() {
 
   const [reminders, setReminders] = useState<HealthReminderItem[]>([]);
   const [familyMembers, setFamilyMembers] = useState<FamilyMember[]>([]);
+  const [familyGroups, setFamilyGroups] = useState<FamilyGroupSummary[]>([]);
   const [prefs, setPrefs] = useState<UserNotificationPreferences>(
     DEFAULT_USER_NOTIFICATION_PREFERENCES
   );
@@ -116,6 +161,8 @@ export default function HealthReminderScreen() {
     useState<NotificationPermissionState>('undetermined');
 
   const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
+  const [audienceFilter, setAudienceFilter] =
+    useState<HealthReminderAudienceFilter>('all');
   const [activeFilter, setActiveFilter] = useState<HealthReminderFilter>('all');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -133,11 +180,39 @@ export default function HealthReminderScreen() {
   );
   const [formInitialDate, setFormInitialDate] = useState<string | null>(null);
   const [detailItem, setDetailItem] = useState<HealthReminderItem | null>(null);
+  const [handledDeepLinkId, setHandledDeepLinkId] = useState<string | null>(
+    null
+  );
+
+  const memberNameByUserId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const member of familyMembers) {
+      if (member.userId) {
+        map.set(member.userId, member.name);
+      }
+    }
+    return map;
+  }, [familyMembers]);
+
+  const formatRecipientsSummary = useCallback(
+    (item: HealthReminderItem): string => {
+      if (item.scope === 'personal') return 'Diri Sendiri';
+      if (item.recipientMode === 'all') return 'Seluruh Keluarga';
+      if (item.recipients.length === 0) return 'Anggota Terpilih';
+      const names = item.recipients.map((r) => {
+        if (r.recipientUserId === activeUserId) return 'Saya';
+        return memberNameByUserId.get(r.recipientUserId) ?? 'Anggota';
+      });
+      return names.join(', ');
+    },
+    [activeUserId, memberNameByUserId]
+  );
 
   const loadAllData = useCallback(
     async (refresh = false) => {
       if (!activeUserId) {
         setReminders([]);
+        setFamilyGroups([]);
         setIsLoading(false);
         return;
       }
@@ -147,25 +222,33 @@ export default function HealthReminderScreen() {
       setLoadError(null);
 
       try {
-        const [items, members, loadedPrefs, perm] = await Promise.all([
-          getUserHealthReminders(activeUserId),
-          getFamilyMembers(),
-          loadUserNotificationPreferences(activeUserId),
-          getNotificationPermissionStateAsync(),
-        ]);
+        const [fetchRes, members, groups, loadedPrefs, perm] =
+          await Promise.all([
+            getUserHealthRemindersWithMeta(activeUserId),
+            getFamilyMembers(),
+            getMyFamilyGroups(),
+            loadUserNotificationPreferences(activeUserId),
+            getNotificationPermissionStateAsync(),
+          ]);
 
-        setReminders(items);
+        setReminders(fetchRes.items);
         setFamilyMembers(members);
+        setFamilyGroups(groups);
         setPrefs(loadedPrefs);
         setPermissionState(perm.status);
 
+        void syncAllPersonalReminderNotificationsAsync(
+          activeUserId,
+          fetchRes.items,
+          { isAuthoritative: fetchRes.isAuthoritative }
+        );
+
         if (perm.granted) {
-          void syncAllPersonalReminderNotificationsAsync(activeUserId, items);
           void syncSmartDailyRemindersAsync({
             userId: activeUserId,
             displayName: userDisplayName,
             preferences: loadedPrefs,
-            reminders: items,
+            reminders: fetchRes.items,
             requestPermission: false,
           });
         }
@@ -187,6 +270,33 @@ export default function HealthReminderScreen() {
     void loadAllData();
   }, [loadAllData]);
 
+  // Sinkronisasi realtime saat ada perubahan pengingat keluarga atau keanggotaan grup
+  useEffect(() => {
+    if (!activeUserId) return;
+    const unsubRealtime = subscribeHealthRemindersRealtime(activeUserId, () => {
+      void loadAllData(true);
+    });
+    const unsubFamily = subscribeFamilyMembershipChanged(() => {
+      void loadAllData(true);
+    });
+    return () => {
+      unsubRealtime();
+      unsubFamily();
+    };
+  }, [activeUserId, loadAllData]);
+
+  // Buka detail pengingat otomatis saat pengguna mengetuk notifikasi dengan reminderId
+  useEffect(() => {
+    const requestedId =
+      typeof params.reminderId === 'string' ? params.reminderId.trim() : '';
+    if (!requestedId || requestedId === handledDeepLinkId || isLoading) return;
+    const matched = reminders.find((r) => r.id === requestedId);
+    if (matched) {
+      setDetailItem(matched);
+      setHandledDeepLinkId(requestedId);
+    }
+  }, [params.reminderId, reminders, handledDeepLinkId, isLoading]);
+
   const showFeedback = (type: 'info' | 'error', text: string) => {
     setFeedback({ type, text });
   };
@@ -195,7 +305,9 @@ export default function HealthReminderScreen() {
     const result = await ensureNotificationPermissionAsync();
     setPermissionState(result.status);
     if (result.granted && activeUserId) {
-      await syncAllPersonalReminderNotificationsAsync(activeUserId, reminders);
+      await syncAllPersonalReminderNotificationsAsync(activeUserId, reminders, {
+        isAuthoritative: true,
+      });
       await syncSmartDailyRemindersAsync({
         userId: activeUserId,
         displayName: userDisplayName,
@@ -260,7 +372,7 @@ export default function HealthReminderScreen() {
       const scheduled = await syncPersonalReminderNotificationAsync(
         activeUserId,
         savedItem,
-        true
+        savedItem.scope === 'personal'
       );
       const perm = await getNotificationPermissionStateAsync();
       setPermissionState(perm.status);
@@ -278,9 +390,11 @@ export default function HealthReminderScreen() {
         'info',
         formMode === 'edit'
           ? 'Pengingat kesehatan diperbarui.'
-          : scheduled || Platform.OS === 'web'
-            ? 'Pengingat kesehatan berhasil ditambahkan.'
-            : 'Pengingat tersimpan. Aktifkan izin notifikasi agar pengingat berbunyi.'
+          : savedItem.scope === 'family'
+            ? 'Pengingat keluarga berhasil disimpan.'
+            : scheduled || Platform.OS === 'web'
+              ? 'Pengingat pribadi berhasil ditambahkan.'
+              : 'Pengingat tersimpan. Aktifkan izin notifikasi agar pengingat berbunyi.'
       );
     } finally {
       setIsSubmitting(false);
@@ -372,7 +486,7 @@ export default function HealthReminderScreen() {
     if (!activeUserId) return;
     try {
       await cancelPersonalReminderNotificationAsync(activeUserId, item.id);
-      await deleteHealthReminder(activeUserId, item.id);
+      await deleteHealthReminder(activeUserId, item.id, item);
 
       const nextList = reminders.filter((r) => r.id !== item.id);
       setReminders(nextList);
@@ -446,6 +560,18 @@ export default function HealthReminderScreen() {
   const isCheckedInToday = prefs.lastCheckinDate === todayStr;
 
   const filteredReminders = reminders.filter((item) => {
+    if (audienceFilter === 'personal' && item.scope !== 'personal') {
+      return false;
+    }
+    if (audienceFilter === 'family' && item.scope !== 'family') {
+      return false;
+    }
+    if (
+      audienceFilter === 'assigned_to_me' &&
+      !(item.scope === 'family' && item.isAssignedToMe)
+    ) {
+      return false;
+    }
     if (activeFilter === 'all') return true;
     return computeHealthReminderStatus(item) === activeFilter;
   });
@@ -755,7 +881,42 @@ export default function HealthReminderScreen() {
           />
         ) : (
           <>
-            {/* Filter Jadwal */}
+            {/* Filter Cakupan (Pribadi / Keluarga / Untuk Saya) */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.audienceFilterRow}
+            >
+              {AUDIENCE_FILTER_OPTIONS.map((opt) => {
+                const selected = audienceFilter === opt.key;
+                return (
+                  <Pressable
+                    key={opt.key}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      void triggerSelectionHaptic();
+                      setAudienceFilter(opt.key);
+                    }}
+                    style={[
+                      styles.audienceFilterPill,
+                      selected && styles.audienceFilterPillActive,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.audienceFilterText,
+                        selected && styles.audienceFilterTextActive,
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            {/* Filter Status Jadwal */}
             <ScrollView
               horizontal
               showsHorizontalScrollIndicator={false}
@@ -881,16 +1042,39 @@ export default function HealthReminderScreen() {
                           </View>
 
                           <View style={styles.reminderMetaLine}>
-                            <View style={styles.metaTag}>
-                              <Ionicons
-                                name="person-outline"
-                                size={12}
-                                color={reminderColors.muted}
-                              />
-                              <Text style={styles.metaText} numberOfLines={1}>
-                                {item.familyMemberName}
-                              </Text>
-                            </View>
+                            {(() => {
+                              const badge = getAudienceBadge(item);
+                              return (
+                                <View
+                                  style={[
+                                    styles.scopePill,
+                                    { backgroundColor: badge.bg },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.scopePillText,
+                                      { color: badge.color },
+                                    ]}
+                                  >
+                                    {badge.label}
+                                  </Text>
+                                </View>
+                              );
+                            })()}
+
+                            {item.scope === 'family' ? (
+                              <View style={styles.metaTag}>
+                                <Ionicons
+                                  name="people-outline"
+                                  size={12}
+                                  color={reminderColors.muted}
+                                />
+                                <Text style={styles.metaText} numberOfLines={2}>
+                                  {formatRecipientsSummary(item)}
+                                </Text>
+                              </View>
+                            ) : null}
 
                             <View style={styles.metaTag}>
                               <Ionicons
@@ -944,60 +1128,72 @@ export default function HealthReminderScreen() {
                       </View>
 
                       <View style={styles.cardFooterRow}>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={
-                            isCompleted
-                              ? 'Batalkan status selesai'
-                              : 'Tandai selesai'
-                          }
-                          onPress={() => {
-                            void handleToggleCompleted(item);
-                          }}
-                          style={[
-                            styles.completeToggleButton,
-                            isCompleted && styles.completeToggleButtonDone,
-                          ]}
-                        >
-                          <Ionicons
-                            name={
+                        {item.canComplete ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={
                               isCompleted
-                                ? 'checkmark-circle'
-                                : 'checkmark-circle-outline'
+                                ? 'Batalkan status selesai'
+                                : 'Tandai selesai'
                             }
-                            size={16}
-                            color={
-                              isCompleted
-                                ? reminderColors.success
-                                : reminderColors.secondary
-                            }
-                          />
-                          <Text
+                            onPress={() => {
+                              void handleToggleCompleted(item);
+                            }}
                             style={[
-                              styles.completeToggleText,
-                              isCompleted && styles.completeToggleTextDone,
+                              styles.completeToggleButton,
+                              isCompleted && styles.completeToggleButtonDone,
                             ]}
                           >
-                            {isCompleted ? 'Selesai' : 'Tandai Selesai'}
+                            <Ionicons
+                              name={
+                                isCompleted
+                                  ? 'checkmark-circle'
+                                  : 'checkmark-circle-outline'
+                              }
+                              size={16}
+                              color={
+                                isCompleted
+                                  ? reminderColors.success
+                                  : reminderColors.secondary
+                              }
+                            />
+                            <Text
+                              style={[
+                                styles.completeToggleText,
+                                isCompleted && styles.completeToggleTextDone,
+                              ]}
+                            >
+                              {isCompleted ? 'Selesai' : 'Tandai Selesai'}
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <Text style={styles.readonlyHintText}>
+                            Dibuat oleh {item.creatorName || 'anggota keluarga'}
                           </Text>
-                        </Pressable>
+                        )}
 
-                        <View style={styles.switchWrap}>
+                        {item.canEdit ? (
+                          <View style={styles.switchWrap}>
+                            <Text style={styles.switchLabel}>
+                              {item.isActive ? 'Aktif' : 'Nonaktif'}
+                            </Text>
+                            <Switch
+                              accessibilityLabel={`Aktifkan pengingat ${item.title}`}
+                              value={item.isActive}
+                              onValueChange={(val) => {
+                                void handleToggleActive(item, val);
+                              }}
+                              trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
+                              thumbColor={
+                                item.isActive ? reminderColors.primary : '#F8FAFC'
+                              }
+                            />
+                          </View>
+                        ) : (
                           <Text style={styles.switchLabel}>
                             {item.isActive ? 'Aktif' : 'Nonaktif'}
                           </Text>
-                          <Switch
-                            accessibilityLabel={`Aktifkan pengingat ${item.title}`}
-                            value={item.isActive}
-                            onValueChange={(val) => {
-                              void handleToggleActive(item, val);
-                            }}
-                            trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
-                            thumbColor={
-                              item.isActive ? reminderColors.primary : '#F8FAFC'
-                            }
-                          />
-                        </View>
+                        )}
                       </View>
                     </Pressable>
                   );
@@ -1012,9 +1208,11 @@ export default function HealthReminderScreen() {
       <ReminderFormSheet
         visible={isFormVisible}
         mode={formMode}
+        activeUserId={activeUserId}
         initialItem={editingItem}
         initialDate={formInitialDate}
         familyMembers={familyMembers}
+        familyGroups={familyGroups}
         isSubmitting={isSubmitting}
         onClose={() => setIsFormVisible(false)}
         onSubmit={handleSubmitForm}
@@ -1062,11 +1260,43 @@ export default function HealthReminderScreen() {
               <ScrollView showsVerticalScrollIndicator={false}>
                 <View style={styles.detailInfoCard}>
                   <View style={styles.detailInfoRow}>
-                    <Text style={styles.detailInfoLabel}>Anggota Keluarga</Text>
+                    <Text style={styles.detailInfoLabel}>Jenis Pengingat</Text>
                     <Text style={styles.detailInfoValue}>
-                      {detailItem.familyMemberName}
+                      {detailItem.scope === 'personal'
+                        ? 'Pribadi'
+                        : detailItem.recipientMode === 'all'
+                          ? 'Seluruh Keluarga'
+                          : 'Anggota Tertentu'}
                     </Text>
                   </View>
+                  {detailItem.scope === 'family' ? (
+                    <>
+                      <View style={styles.detailInfoRow}>
+                        <Text style={styles.detailInfoLabel}>Pembuat</Text>
+                        <Text style={styles.detailInfoValue}>
+                          {detailItem.isCreatedByMe
+                            ? 'Saya'
+                            : detailItem.creatorName ||
+                              memberNameByUserId.get(detailItem.userId) ||
+                              'Anggota Keluarga'}
+                        </Text>
+                      </View>
+                      <View style={styles.detailInfoRow}>
+                        <Text style={styles.detailInfoLabel}>Penerima</Text>
+                        <Text style={styles.detailInfoValue}>
+                          {formatRecipientsSummary(detailItem)}
+                        </Text>
+                      </View>
+                      {detailItem.familyMemberId ? (
+                        <View style={styles.detailInfoRow}>
+                          <Text style={styles.detailInfoLabel}>Subjek</Text>
+                          <Text style={styles.detailInfoValue}>
+                            {detailItem.familyMemberName}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </>
+                  ) : null}
                   <View style={styles.detailInfoRow}>
                     <Text style={styles.detailInfoLabel}>Kategori</Text>
                     <Text style={styles.detailInfoValue}>
@@ -1125,52 +1355,60 @@ export default function HealthReminderScreen() {
                 ) : null}
 
                 <View style={styles.detailActionGrid}>
-                  <Pressable
-                    accessibilityRole="button"
-                    style={styles.detailPrimaryBtn}
-                    onPress={() => {
-                      void handleToggleCompleted(detailItem);
-                    }}
-                  >
-                    <Ionicons
-                      name="checkmark-circle-outline"
-                      size={18}
-                      color="#FFFFFF"
-                    />
-                    <Text style={styles.detailPrimaryBtnText}>
-                      {computeHealthReminderStatus(detailItem) === 'completed'
-                        ? 'Batalkan Status Selesai'
-                        : 'Tandai Selesai'}
-                    </Text>
-                  </Pressable>
-
-                  <View style={styles.detailRowActions}>
+                  {detailItem.canComplete ? (
                     <Pressable
                       accessibilityRole="button"
-                      style={styles.detailSecondaryBtn}
-                      onPress={() => handleOpenEdit(detailItem)}
+                      style={styles.detailPrimaryBtn}
+                      onPress={() => {
+                        void handleToggleCompleted(detailItem);
+                      }}
                     >
                       <Ionicons
-                        name="create-outline"
-                        size={17}
-                        color={reminderColors.primary}
+                        name="checkmark-circle-outline"
+                        size={18}
+                        color="#FFFFFF"
                       />
-                      <Text style={styles.detailSecondaryBtnText}>Edit</Text>
+                      <Text style={styles.detailPrimaryBtnText}>
+                        {computeHealthReminderStatus(detailItem) === 'completed'
+                          ? 'Batalkan Status Selesai'
+                          : 'Tandai Selesai'}
+                      </Text>
                     </Pressable>
+                  ) : null}
 
-                    <Pressable
-                      accessibilityRole="button"
-                      style={styles.detailDangerBtn}
-                      onPress={() => handleDeleteConfirmation(detailItem)}
-                    >
-                      <Ionicons
-                        name="trash-outline"
-                        size={17}
-                        color={reminderColors.danger}
-                      />
-                      <Text style={styles.detailDangerBtnText}>Hapus</Text>
-                    </Pressable>
-                  </View>
+                  {detailItem.canEdit || detailItem.canDelete ? (
+                    <View style={styles.detailRowActions}>
+                      {detailItem.canEdit ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.detailSecondaryBtn}
+                          onPress={() => handleOpenEdit(detailItem)}
+                        >
+                          <Ionicons
+                            name="create-outline"
+                            size={17}
+                            color={reminderColors.primary}
+                          />
+                          <Text style={styles.detailSecondaryBtnText}>Edit</Text>
+                        </Pressable>
+                      ) : null}
+
+                      {detailItem.canDelete ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          style={styles.detailDangerBtn}
+                          onPress={() => handleDeleteConfirmation(detailItem)}
+                        >
+                          <Ionicons
+                            name="trash-outline"
+                            size={17}
+                            color={reminderColors.danger}
+                          />
+                          <Text style={styles.detailDangerBtnText}>Hapus</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
                 </View>
               </ScrollView>
             </Pressable>

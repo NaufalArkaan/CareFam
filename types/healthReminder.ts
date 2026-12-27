@@ -14,6 +14,16 @@ export type HealthReminderStatus = 'upcoming' | 'completed' | 'missed';
 
 export type HealthReminderFilter = 'all' | HealthReminderStatus;
 
+export type HealthReminderScope = 'personal' | 'family';
+
+export type HealthReminderRecipientMode = 'self' | 'selected' | 'all';
+
+export type HealthReminderAudienceFilter =
+  | 'all'
+  | 'personal'
+  | 'family'
+  | 'assigned_to_me';
+
 export type ReminderNotificationOffsetKey =
   | 'at_time'
   | 'before_15m'
@@ -136,11 +146,51 @@ export function formatOffsetLabel(
   );
 }
 
+export interface HealthReminderRecipient {
+  recipientUserId: string;
+  recipientMemberId: string | null;
+  recipientName?: string;
+}
+
+export interface HealthReminderCompletion {
+  userId: string;
+  occurrenceDate: string;
+  isCompleted: boolean;
+  completedAt: string | null;
+}
+
 export interface HealthReminderItem {
   id: string;
+  /** ID akun pembuat pengingat */
   userId: string;
+  /** ID akun pengguna yang sedang melihat data ini (untuk evaluasi status selesai per penerima) */
+  viewerUserId?: string;
+  /** Cakupan: 'personal' (lokal) atau 'family' (remote push terjadwal) */
+  scope: HealthReminderScope;
+  /** Mode penerima: 'self' (pribadi), 'selected' (anggota tertentu), atau 'all' (seluruh keluarga) */
+  recipientMode: HealthReminderRecipientMode;
+  /** ID grup keluarga saat scope === 'family' */
+  familyId: string | null;
+  /** ID anggota keluarga subjek pengingat (terpisah dari penerima notifikasi) */
   familyMemberId: string | null;
+  /** Nama subjek pengingat (snapshot atau hasil join family_members) */
   familyMemberName: string;
+  /** Nama pembuat pengingat */
+  creatorName: string | null;
+  /** IANA timezone pembuat (mis. Asia/Jakarta) */
+  timezone: string;
+  /** Versi jadwal untuk invalidasi job lama */
+  scheduleVersion: number;
+  /** Daftar penerima eksplisit saat recipientMode === 'selected' */
+  recipients: HealthReminderRecipient[];
+  /** Catatan penyelesaian per penerima & occurrence */
+  completions: HealthReminderCompletion[];
+  /** Hak akses & relasi terhadap akun aktif */
+  isCreatedByMe: boolean;
+  isAssignedToMe: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+  canComplete: boolean;
   title: string;
   category: HealthReminderCategory;
   /** Format lokal YYYY-MM-DD */
@@ -152,7 +202,7 @@ export interface HealthReminderItem {
   isActive: boolean;
   isCompleted: boolean;
   completedAt: string | null;
-  /** Format YYYY-MM-DD saat terakhir ditandai selesai */
+  /** Format YYYY-MM-DD saat terakhir ditandai selesai (oleh pengguna aktif) */
   lastCompletedDate: string | null;
   /** Daftar pilihan waktu pemberitahuan sebelum jadwal */
   notificationOffsets: ReminderNotificationOffsetKey[];
@@ -168,12 +218,20 @@ export interface HealthReminderItem {
 
 export interface CreateHealthReminderInput {
   title: string;
+  scope?: HealthReminderScope;
+  recipientMode?: HealthReminderRecipientMode;
+  familyId?: string | null;
+  /** Daftar user_id penerima saat scope === 'family' & recipientMode === 'selected' */
+  recipientUserIds?: string[];
+  /** Peta opsional user_id -> family_member_id untuk relasi penerima */
+  recipientMemberIdByUserId?: Record<string, string | null>;
   familyMemberId: string | null;
   familyMemberName: string;
   category: HealthReminderCategory;
   date: string;
   time: string;
   frequency: HealthReminderFrequency;
+  timezone?: string;
   notes?: string | null;
   isActive?: boolean;
   notificationOffsets?: ReminderNotificationOffsetKey[];
@@ -184,12 +242,18 @@ export interface CreateHealthReminderInput {
 
 export interface UpdateHealthReminderInput {
   title?: string;
+  scope?: HealthReminderScope;
+  recipientMode?: HealthReminderRecipientMode;
+  familyId?: string | null;
+  recipientUserIds?: string[];
+  recipientMemberIdByUserId?: Record<string, string | null>;
   familyMemberId?: string | null;
   familyMemberName?: string;
   category?: HealthReminderCategory;
   date?: string;
   time?: string;
   frequency?: HealthReminderFrequency;
+  timezone?: string;
   notes?: string | null;
   isActive?: boolean;
   notificationOffsets?: ReminderNotificationOffsetKey[];
@@ -222,6 +286,8 @@ export interface UserNotificationPreferences {
   weeklyCheckinMinute: number;
   educationUpdatesEnabled: boolean;
   medicalRecordUpdatesEnabled: boolean;
+  /** Preferensi menerima push pengingat kesehatan keluarga (terpisah dari SOS) */
+  familyRemindersEnabled: boolean;
   /** Format YYYY-MM-DD saat terakhir pengguna melakukan check-in harian */
   lastCheckinDate: string | null;
   /** Persetujuan eksplisit (opt-in) menerima push SOS dari keluarga terverifikasi */
@@ -245,6 +311,7 @@ export const DEFAULT_USER_NOTIFICATION_PREFERENCES: UserNotificationPreferences 
   weeklyCheckinMinute: 0,
   educationUpdatesEnabled: true,
   medicalRecordUpdatesEnabled: true,
+  familyRemindersEnabled: true,
   lastCheckinDate: null,
   sosNotificationsConsent: false,
   updatedAt: null,

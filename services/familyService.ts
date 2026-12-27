@@ -7,6 +7,24 @@ const MONITORED_MEMBER_STORAGE_PREFIX = 'carefam_monitored_member_v1_';
 const MONITORED_NONE_SENTINEL = '__NONE__';
 
 const monitoredMemberListeners = new Set<() => void>();
+const familyMembershipListeners = new Set<() => void>();
+
+export function subscribeFamilyMembershipChanged(listener: () => void): () => void {
+  familyMembershipListeners.add(listener);
+  return () => {
+    familyMembershipListeners.delete(listener);
+  };
+}
+
+function notifyFamilyMembershipChanged(): void {
+  familyMembershipListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Abaikan error listener individual
+    }
+  });
+}
 
 export function subscribeMonitoredFamilyMember(listener: () => void): () => void {
   monitoredMemberListeners.add(listener);
@@ -657,6 +675,7 @@ export async function leaveFamilyGroup(familyId: string): Promise<void> {
       extractSupabaseErrorMessage(error, 'Gagal keluar dari grup keluarga.')
     );
   }
+  notifyFamilyMembershipChanged();
 }
 
 export async function transferFamilyOwnership(
@@ -697,6 +716,7 @@ export async function removeFamilyMemberFromGroup(
   if (error) {
     if (isInvitationSchemaMissing(error)) {
       await deleteFamilyMember(familyMemberId);
+      notifyFamilyMembershipChanged();
       return;
     }
     throw new Error(
@@ -706,6 +726,7 @@ export async function removeFamilyMemberFromGroup(
       )
     );
   }
+  notifyFamilyMembershipChanged();
 }
 
 /**
@@ -1229,6 +1250,9 @@ export async function respondToFamilyInvitation(params: {
       );
     }
     throw new Error(error.message || 'Gagal memproses undangan keluarga.');
+  }
+  if (params.accept) {
+    notifyFamilyMembershipChanged();
   }
 }
 

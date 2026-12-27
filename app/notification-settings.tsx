@@ -382,7 +382,8 @@ export default function NotificationSettingsScreen() {
           category: selectedPreset.id,
           screen: selectedPreset.screen,
         },
-        selectedDelay
+        selectedDelay,
+        activeUserId
       );
 
       setActiveDelayed({
@@ -820,6 +821,39 @@ export default function NotificationSettingsScreen() {
         <View style={styles.sectionGroup}>
           <Text style={styles.sectionLabel}>Notifikasi Berbasis Sistem</Text>
           <View style={styles.insetCard}>
+            <View style={[styles.settingRow, styles.rowBorder]}>
+              <View style={styles.rowLeft}>
+                <View style={styles.iconCircle}>
+                  <Ionicons
+                    name="people-outline"
+                    size={17}
+                    color={notifSettingsColors.secondary}
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={styles.rowTitle}>Pengingat Kesehatan Keluarga</Text>
+                  <Text style={styles.rowDesc}>
+                    Terima pemberitahuan jadwal kesehatan dari grup keluarga
+                  </Text>
+                </View>
+              </View>
+              <Switch
+                value={prefs.familyRemindersEnabled}
+                onValueChange={(val) => {
+                  void applyPreferencesUpdate(
+                    { ...prefs, familyRemindersEnabled: val },
+                    false
+                  );
+                }}
+                trackColor={{ false: '#CBD5E1', true: '#93C5FD' }}
+                thumbColor={
+                  prefs.familyRemindersEnabled
+                    ? notifSettingsColors.primary
+                    : '#F8FAFC'
+                }
+              />
+            </View>
+
             <View style={[styles.settingRow, styles.rowBorder]}>
               <View style={styles.rowLeft}>
                 <View style={styles.iconCircle}>

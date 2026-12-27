@@ -528,7 +528,11 @@ export const HealthCalendarView: React.FC<HealthCalendarViewProps> = ({
                       <Text style={styles.dayItemTime}>{item.time}</Text>
                       <Text style={styles.metaSep}>•</Text>
                       <Text style={styles.dayItemMeta} numberOfLines={1}>
-                        {item.familyMemberName}
+                        {item.scope === 'family'
+                          ? item.isAssignedToMe
+                            ? 'Untuk Saya'
+                            : 'Keluarga'
+                          : 'Pribadi'}
                       </Text>
                       <Text style={styles.metaSep}>•</Text>
                       <Text style={styles.dayItemMeta}>

@@ -282,6 +282,43 @@ export const styles = StyleSheet.create({
     gap: 8,
     paddingBottom: 14,
   },
+  audienceFilterRow: {
+    flexDirection: 'row',
+    gap: 7,
+    paddingBottom: 8,
+  },
+  audienceFilterPill: {
+    backgroundColor: '#EDF4FC',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  audienceFilterPillActive: {
+    backgroundColor: reminderColors.secondary,
+  },
+  audienceFilterText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: reminderColors.secondary,
+  },
+  audienceFilterTextActive: {
+    color: '#FFFFFF',
+  },
+  scopePill: {
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
+  },
+  scopePillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  readonlyHintText: {
+    fontSize: 11.5,
+    fontWeight: '500',
+    color: reminderColors.muted,
+    flex: 1,
+  },
   filterPill: {
     backgroundColor: reminderColors.surface,
     borderRadius: 999,
@@ -404,11 +441,14 @@ export const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
+    flexShrink: 1,
+    maxWidth: '100%',
   },
   metaText: {
     fontSize: 12,
     fontWeight: '500',
     color: reminderColors.muted,
+    flexShrink: 1,
   },
   metaTextStrong: {
     fontSize: 12,
@@ -545,12 +585,12 @@ export const styles = StyleSheet.create({
   },
   detailInfoRow: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     justifyContent: 'space-between',
     paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: '#E8F0F8',
-    gap: 10,
+    gap: 12,
   },
   detailInfoRowLast: {
     borderBottomWidth: 0,
@@ -559,6 +599,7 @@ export const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '600',
     color: reminderColors.muted,
+    flexShrink: 0,
   },
   detailInfoValue: {
     flex: 1,
@@ -566,6 +607,7 @@ export const styles = StyleSheet.create({
     fontWeight: '700',
     color: reminderColors.primary,
     textAlign: 'right',
+    lineHeight: 18,
   },
   detailNotesBox: {
     backgroundColor: '#F5F7FA',

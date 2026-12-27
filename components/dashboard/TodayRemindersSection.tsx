@@ -23,7 +23,7 @@ export interface TodayRemindersSectionProps {
   entries: readonly TodayReminderEntry[];
   isLoading: boolean;
   onPressSeeAll: () => void;
-  onPressReminder: () => void;
+  onPressReminder: (reminderId: string) => void;
 }
 
 function getStatusMeta(status: HealthReminderStatus): {
@@ -104,7 +104,7 @@ export const TodayRemindersSection: React.FC<TodayRemindersSectionProps> = ({
                 key={item.id}
                 accessibilityRole="button"
                 accessibilityLabel={`Lihat pengingat ${item.title}`}
-                onPress={onPressReminder}
+                onPress={() => onPressReminder(item.id)}
                 style={({ pressed }) => [
                   styles.itemRow,
                   !isLast && styles.itemRowBorder,
@@ -127,7 +127,11 @@ export const TodayRemindersSection: React.FC<TodayRemindersSectionProps> = ({
                   </Text>
                   <View style={styles.itemMetaRow}>
                     <Text style={styles.itemMember} numberOfLines={1}>
-                      {item.familyMemberName}
+                      {item.scope === 'family'
+                        ? item.isAssignedToMe
+                          ? 'Keluarga • Untuk Saya'
+                          : 'Keluarga'
+                        : 'Pribadi'}
                     </Text>
                     <Text style={styles.metaDot}>•</Text>
                     <Ionicons name="time-outline" size={12} color="#53687E" />

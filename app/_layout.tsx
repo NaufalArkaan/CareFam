@@ -9,14 +9,16 @@ import {
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef, useState } from "react";
-import { Platform, StyleSheet, View } from "react-native";
+import { AppState, Platform, StyleSheet, View } from "react-native";
 import { SplashScreenView } from "../components/common/SplashScreenView";
 import { FloatingBottomNav } from "../components/navigation/FloatingBottomNav";
 import { AuthProvider, useAuth } from "../context/AuthContext";
+import { subscribeFamilyMembershipChanged } from "../services/familyService";
 import {
   clearUserScopedLocalNotificationsAsync,
   configureForegroundNotificationHandler,
   ensureAllCareFamNotificationChannelsAsync,
+  syncHealthRemindersForUserAsync,
 } from "../services/localNotificationService";
 import {
   extractNotificationResponseData,
@@ -91,7 +93,52 @@ function RootNavigation() {
       void syncExistingPushTokenIfGrantedAsync();
     }
 
+    if (currentUserId && currentUserId !== prevUserId) {
+      const displayName =
+        (user?.user_metadata?.full_name as string | undefined) ||
+        (user?.user_metadata?.callsign as string | undefined) ||
+        "Keluarga";
+      void syncHealthRemindersForUserAsync({
+        userId: currentUserId,
+        displayName,
+      });
+    }
+
     previousUserIdRef.current = currentUserId;
+  }, [isLoading, session, user]);
+
+  // Sinkronisasi ulang pengingat lokal & pembersihan orphan saat aplikasi aktif kembali dari background
+  // atau saat keanggotaan grup keluarga berubah (tanpa mengganggu mekanisme Emergency SOS)
+  useEffect(() => {
+    if (isLoading || !session || !user) return;
+    const activeUserId = user.id;
+    const displayName =
+      (user.user_metadata?.full_name as string | undefined) ||
+      (user.user_metadata?.callsign as string | undefined) ||
+      "Keluarga";
+
+    let lastAppState = AppState.currentState;
+    const appStateSub = AppState.addEventListener("change", (nextState) => {
+      if (lastAppState !== "active" && nextState === "active") {
+        void syncHealthRemindersForUserAsync({
+          userId: activeUserId,
+          displayName,
+        });
+      }
+      lastAppState = nextState;
+    });
+
+    const unsubFamily = subscribeFamilyMembershipChanged(() => {
+      void syncHealthRemindersForUserAsync({
+        userId: activeUserId,
+        displayName,
+      });
+    });
+
+    return () => {
+      appStateSub.remove();
+      unsubFamily();
+    };
   }, [isLoading, session, user]);
 
   // Sinkronkan ulang token push secara otomatis ketika FCM/APNs melakukan rotasi token saat sesi aktif

@@ -18,9 +18,11 @@ import {
 } from '../services/familyService';
 import {
   getTodayUpcomingReminders,
-  getUserHealthReminders,
+  getUserHealthRemindersWithMeta,
   subscribeHealthReminders,
+  subscribeHealthRemindersRealtime,
 } from '../services/healthReminderService';
+import { syncAllPersonalReminderNotificationsAsync } from '../services/localNotificationService';
 import { subscribeUserProfile } from '../services/profileService';
 import {
   DEFAULT_SYSTEM_SETTINGS,
@@ -73,8 +75,13 @@ export default function UserDashboardScreen() {
     }
     setIsRemindersLoading(true);
     try {
-      const all = await getUserHealthReminders(user.id);
-      setTodayReminders(getTodayUpcomingReminders(all, 2));
+      const fetchRes = await getUserHealthRemindersWithMeta(user.id);
+      setTodayReminders(getTodayUpcomingReminders(fetchRes.items, 2));
+      if (fetchRes.isAuthoritative) {
+        void syncAllPersonalReminderNotificationsAsync(user.id, fetchRes.items, {
+          isAuthoritative: true,
+        });
+      }
     } catch {
       setTodayReminders([]);
     } finally {
@@ -147,6 +154,11 @@ export default function UserDashboardScreen() {
     const unsubReminders = subscribeHealthReminders(() => {
       void loadTodayReminders();
     });
+    const unsubRealtime = user?.id
+      ? subscribeHealthRemindersRealtime(user.id, () => {
+          void loadTodayReminders();
+        })
+      : () => {};
     const unsubProfile = subscribeUserProfile(() => {
       void loadProfileHeaderData();
     });
@@ -155,10 +167,11 @@ export default function UserDashboardScreen() {
     });
     return () => {
       unsubReminders();
+      unsubRealtime();
       unsubProfile();
       unsubSettings();
     };
-  }, [loadTodayReminders, loadProfileHeaderData]);
+  }, [loadTodayReminders, loadProfileHeaderData, user?.id]);
 
   const displayName =
     dashboardData.fullName || dashboardData.callsign || 'Pengguna';
@@ -231,7 +244,12 @@ export default function UserDashboardScreen() {
           entries={todayReminders}
           isLoading={isRemindersLoading}
           onPressSeeAll={() => router.replace('/health-reminder')}
-          onPressReminder={() => router.replace('/health-reminder')}
+          onPressReminder={(reminderId) =>
+            router.push({
+              pathname: '/health-reminder',
+              params: { reminderId },
+            })
+          }
         />
 
         {/* Layanan Keluarga — Compact Shortcut Grid 3 × 2 */}

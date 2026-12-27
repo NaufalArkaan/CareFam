@@ -23,6 +23,7 @@ export type AllowedNotificationRoute =
   | '/family'
   | `/family/${string}`
   | '/health-reminder'
+  | `/health-reminder?reminderId=${string}`
   | '/notification-settings'
   | '/push-notifications'
   | '/hospital-finder'
@@ -229,6 +230,23 @@ export function resolveNotificationPayload(
         payloadType: validatedType,
         validatedParamId: cleanSosId,
         reason: `Screen 'emergency-sos' dengan sosId tervalidasi dipetakan ke ${sosDetailRoute}.`,
+      };
+    }
+
+    // Jika notifikasi pengingat kesehatan membawa reminderId tervalidasi, arahkan langsung ke pengingat terkait
+    if (screenKey === 'health-reminder' && isValidRouteParamId(data.reminderId)) {
+      const cleanReminderId = data.reminderId.trim();
+      const reminderDetailRoute: AllowedNotificationRoute = `/health-reminder?reminderId=${cleanReminderId}`;
+      return {
+        isValid: true,
+        status: 'valid',
+        targetRoute: reminderDetailRoute,
+        fallbackRoute,
+        resolvedRoute: reminderDetailRoute,
+        screenKey,
+        payloadType: validatedType,
+        validatedParamId: cleanReminderId,
+        reason: `Screen 'health-reminder' dengan reminderId tervalidasi dipetakan ke ${reminderDetailRoute}.`,
       };
     }
 

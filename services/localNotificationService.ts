@@ -16,7 +16,9 @@ import {
 import {
   computeHealthReminderStatus,
   getLocalDateString,
+  getUserHealthRemindersWithMeta,
   hasUnfinishedRemindersToday,
+  loadUserNotificationPreferences,
   parseLocalDate,
   parseTimeHHMM,
 } from './healthReminderService';
@@ -70,6 +72,8 @@ const CAREFAM_CHANNEL_DEFINITIONS: ReadonlyArray<{
 
 export function resolveReminderChannelId(category?: string): string {
   if (
+    category === 'routine_check' ||
+    category === 'doctor_visit' ||
     category === 'pemeriksaan_kesehatan' ||
     category === 'kontrol_rumah_sakit' ||
     category === 'family_checkup'
@@ -85,6 +89,7 @@ const SMART_DAILY_CHECK_PREFIX = 'carefam-smart-daily-check-';
 const SMART_EVENING_PREFIX = 'carefam-smart-evening-';
 const SMART_WEEKLY_PREFIX = 'carefam-smart-weekly-';
 const TEST_DAILY_PREFIX = 'carefam-test-daily-';
+const TEST_DELAYED_PREFIX = 'carefam-test-delayed-';
 
 export type ReminderCategory =
   | 'medical_review'
@@ -362,7 +367,8 @@ export async function sendInstantLocalNotification(
 
 export async function scheduleDelayedLocalNotification(
   input: LocalReminderContentInput,
-  delaySeconds: number
+  delaySeconds: number,
+  userId?: string
 ): Promise<string> {
   if (Platform.OS === 'web') {
     throw new Error(
@@ -392,7 +398,12 @@ export async function scheduleDelayedLocalNotification(
       : {}),
   };
 
+  const identifier = userId?.trim()
+    ? `${TEST_DELAYED_PREFIX}${sanitizeUserScope(userId)}-${Date.now()}`
+    : undefined;
+
   return Notifications.scheduleNotificationAsync({
+    ...(identifier ? { identifier } : {}),
     content: {
       title: input.title,
       body: input.body,
@@ -492,6 +503,8 @@ export async function cancelLocalNotificationById(
 
 export interface PersonalReminderTriggerSpec {
   offsetKey: ReminderNotificationOffsetKey;
+  /** Suffix tambahan bila 1 offset dijadwalkan ke beberapa tanggal DATE (mis. start_date masa depan) */
+  instanceKey?: string;
   label: string;
   body: string;
   triggerType: 'date' | 'daily' | 'weekly';
@@ -504,9 +517,11 @@ export interface PersonalReminderTriggerSpec {
 export function getPersonalReminderOffsetNotificationId(
   userId: string,
   reminderId: string,
-  offsetKey: ReminderNotificationOffsetKey
+  offsetKey: ReminderNotificationOffsetKey,
+  instanceKey?: string
 ): string {
-  return `${getPersonalReminderNotificationId(userId, reminderId)}::${offsetKey}`;
+  const base = `${getPersonalReminderNotificationId(userId, reminderId)}::${offsetKey}`;
+  return instanceKey ? `${base}::${instanceKey}` : base;
 }
 
 /**
@@ -627,8 +642,40 @@ export function computePersonalReminderTriggerSpecs(
     }
 
     if (item.frequency === 'daily') {
-      // Pengingat harian sudah berulang tiap hari; offset berbasis H-1/H-2/H-7 hanya berlaku bila dikonversi ke menit < 24 jam
+      // Pengingat harian sudah berulang tiap hari; offset berbasis H-1/H-2/H-7 tidak berlaku
       if (minsBefore === null) continue;
+
+      const todayStr = getLocalDateString(now);
+      const parsedStart = parseLocalDate(item.date);
+
+      // Hormati start_date masa depan: jangan jadwalkan trigger DAILY yang mulai berbunyi sebelum start_date.
+      // Gunakan trigger DATE eksak mulai start_date untuk 7 hari ke depan sampai tanggal mulai tiba.
+      if (parsedStart && item.date > todayStr) {
+        for (let dayOffset = 0; dayOffset < 7; dayOffset += 1) {
+          const occDate = new Date(
+            parsedStart.getFullYear(),
+            parsedStart.getMonth(),
+            parsedStart.getDate() + dayOffset,
+            hour,
+            minute,
+            0,
+            0
+          );
+          const fireDate = new Date(occDate.getTime() - minsBefore * 60_000);
+          if (fireDate.getTime() > now.getTime()) {
+            specs.push({
+              offsetKey,
+              instanceKey: getLocalDateString(occDate),
+              label,
+              body: buildBody(offsetKey),
+              triggerType: 'date',
+              date: fireDate,
+            });
+          }
+        }
+        continue;
+      }
+
       const totalScheduleMinutes = hour * 60 + minute;
       const shiftedMinutes =
         (((totalScheduleMinutes - minsBefore) % 1440) + 1440) % 1440;
@@ -647,7 +694,49 @@ export function computePersonalReminderTriggerSpecs(
     }
 
     // Frequency 'weekly' (Expo weekday: 1 = Minggu .. 7 = Sabtu)
+    const todayStr = getLocalDateString(now);
     const anchor = parseLocalDate(item.date) ?? now;
+
+    // Hormati start_date masa depan untuk pengingat mingguan: jadwalkan 2 occurrence DATE pertama mulai start_date
+    if (parseLocalDate(item.date) && item.date > todayStr) {
+      for (let weekIdx = 0; weekIdx < 2; weekIdx += 1) {
+        const occDate = new Date(
+          anchor.getFullYear(),
+          anchor.getMonth(),
+          anchor.getDate() + weekIdx * 7,
+          hour,
+          minute,
+          0,
+          0
+        );
+        let fireDate: Date | null = null;
+        if (daysBefore !== null) {
+          fireDate = new Date(
+            occDate.getFullYear(),
+            occDate.getMonth(),
+            occDate.getDate() - daysBefore,
+            dayBeforeHour,
+            dayBeforeMinute,
+            0,
+            0
+          );
+        } else if (minsBefore !== null) {
+          fireDate = new Date(occDate.getTime() - minsBefore * 60_000);
+        }
+        if (fireDate && fireDate.getTime() > now.getTime()) {
+          specs.push({
+            offsetKey,
+            instanceKey: getLocalDateString(occDate),
+            label,
+            body: buildBody(offsetKey),
+            triggerType: 'date',
+            date: fireDate,
+          });
+        }
+      }
+      continue;
+    }
+
     const baseDayIndex = anchor.getDay(); // 0..6
 
     if (daysBefore !== null) {
@@ -747,6 +836,12 @@ export async function syncPersonalReminderNotificationAsync(
   // Batalkan seluruh offset lama milik pengingat ini sebelum menyusun ulang
   await cancelPersonalReminderNotificationAsync(userId, item.id);
 
+  // Pengingat keluarga menggunakan remote push server-side sebagai mekanisme utama
+  // agar tidak pernah terduplikasi dengan local notification.
+  if (item.scope !== 'personal' || item.userId !== userId) {
+    return false;
+  }
+
   const currentStatus = computeHealthReminderStatus(item);
   if (!item.isActive || (item.frequency === 'once' && currentStatus === 'completed')) {
     return false;
@@ -782,7 +877,8 @@ export async function syncPersonalReminderNotificationAsync(
     const identifier = getPersonalReminderOffsetNotificationId(
       userId,
       item.id,
-      spec.offsetKey
+      spec.offsetKey,
+      spec.instanceKey
     );
 
     const payload: LocalReminderPayload = {
@@ -873,18 +969,108 @@ export async function syncPersonalReminderNotificationAsync(
 
 export async function syncAllPersonalReminderNotificationsAsync(
   userId: string,
-  items: readonly HealthReminderItem[]
+  items: readonly HealthReminderItem[],
+  options: { isAuthoritative?: boolean } = {}
 ): Promise<void> {
   if (Platform.OS === 'web' || !userId.trim()) return;
+
+  const isAuthoritative = options.isAuthoritative === true;
+  const userPersonalPrefix = `${PERSONAL_REMINDER_PREFIX}${sanitizeUserScope(userId)}-`;
+
+  // 1. Pembersihan orphan local notification HANYA saat hasil dari server otoritatif
+  //    (menghapus jadwal lokal yang sudah dihapus di DB, dinonaktifkan, hilang akses, atau beralih ke family remote push)
+  if (isAuthoritative) {
+    const activePersonalBaseIds = new Set<string>();
+    for (const item of items) {
+      if (
+        item.scope === 'personal' &&
+        item.userId === userId &&
+        item.isActive &&
+        !(item.frequency === 'once' && computeHealthReminderStatus(item) === 'completed')
+      ) {
+        activePersonalBaseIds.add(
+          getPersonalReminderNotificationId(userId, item.id)
+        );
+      }
+    }
+
+    try {
+      const allScheduled = await Notifications.getAllScheduledNotificationsAsync();
+      for (const req of allScheduled) {
+        if (!req.identifier.startsWith(userPersonalPrefix)) continue;
+        const baseId = req.identifier.split('::')[0];
+        if (!activePersonalBaseIds.has(baseId)) {
+          await cancelNotificationSafeAsync(req.identifier);
+        }
+      }
+    } catch {
+      // Abaikan bila OS gagal mengembalikan daftar terjadwal
+    }
+  }
 
   const perm = await getNotificationPermissionStateAsync();
   if (!perm.granted) return;
 
+  // 2. Sinkronkan pengingat pribadi milik user (pengingat family akan otomatis dibatalkan jadwal lokal lamanya)
   for (const item of items) {
     try {
       await syncPersonalReminderNotificationAsync(userId, item, false);
     } catch {
       // Lanjutkan ke jadwal berikutnya bila satu jadwal gagal
+    }
+  }
+}
+
+let inFlightUserSync: { userId: string; promise: Promise<void> } | null = null;
+
+/**
+ * Sinkronisasi terpadu pengingat pribadi & Smart Daily Reminder saat login,
+ * aplikasi dibuka/aktif kembali, atau keanggotaan grup keluarga berubah.
+ * Dilindungi deduplikasi in-flight agar tidak terjadi race condition.
+ */
+export async function syncHealthRemindersForUserAsync(params: {
+  userId: string;
+  displayName?: string | null;
+}): Promise<void> {
+  const { userId, displayName } = params;
+  if (Platform.OS === 'web' || !userId.trim()) return;
+
+  if (inFlightUserSync && inFlightUserSync.userId === userId) {
+    return inFlightUserSync.promise;
+  }
+
+  const run = (async () => {
+    try {
+      const [fetchRes, prefs, perm] = await Promise.all([
+        getUserHealthRemindersWithMeta(userId),
+        loadUserNotificationPreferences(userId),
+        getNotificationPermissionStateAsync(),
+      ]);
+
+      await syncAllPersonalReminderNotificationsAsync(userId, fetchRes.items, {
+        isAuthoritative: fetchRes.isAuthoritative,
+      });
+
+      if (perm.granted) {
+        await syncSmartDailyRemindersAsync({
+          userId,
+          displayName,
+          preferences: prefs,
+          reminders: fetchRes.items,
+          requestPermission: false,
+        });
+      }
+    } catch {
+      // Jangan mengganggu startup/foreground bila jaringan sedang tidak tersedia
+    }
+  })();
+
+  inFlightUserSync = { userId, promise: run };
+  try {
+    await run;
+  } finally {
+    if (inFlightUserSync?.promise === run) {
+      inFlightUserSync = null;
     }
   }
 }
@@ -1153,6 +1339,7 @@ export async function clearUserScopedLocalNotificationsAsync(
     `${SMART_EVENING_PREFIX}${scope}`,
     `${SMART_WEEKLY_PREFIX}${scope}`,
     `${TEST_DAILY_PREFIX}${scope}`,
+    `${TEST_DELAYED_PREFIX}${scope}-`,
   ];
 
   try {
