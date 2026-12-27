@@ -475,6 +475,7 @@ export default function UserProfileScreen() {
                 accessibilityLabel="Buka pengaturan notifikasi"
                 style={({ pressed }) => [
                   styles.actionRow,
+                  styles.infoRowBorder,
                   { opacity: pressed ? 0.72 : 1 },
                 ]}
                 onPress={() => router.push('/notification-settings')}
@@ -488,6 +489,32 @@ export default function UserProfileScreen() {
                     />
                   </View>
                   <Text style={styles.actionTitle}>Pengaturan Notifikasi</Text>
+                </View>
+                <Ionicons
+                  name="chevron-forward"
+                  size={18}
+                  color={profileColors.muted}
+                />
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Buka halaman laporan dan bantuan"
+                style={({ pressed }) => [
+                  styles.actionRow,
+                  { opacity: pressed ? 0.72 : 1 },
+                ]}
+                onPress={() => router.push('/reports')}
+              >
+                <View style={styles.rowLeft}>
+                  <View style={styles.rowIconCircle}>
+                    <Ionicons
+                      name="flag-outline"
+                      size={16}
+                      color={profileColors.secondary}
+                    />
+                  </View>
+                  <Text style={styles.actionTitle}>Laporan & Bantuan</Text>
                 </View>
                 <Ionicons
                   name="chevron-forward"

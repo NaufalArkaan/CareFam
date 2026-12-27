@@ -263,6 +263,144 @@ export async function updateReportStatus(
 }
 
 /**
+ * Parameter pengiriman laporan baru dari sisi Pengguna (User).
+ */
+export interface CreateUserReportParams {
+  reportType: ReportType;
+  title: string;
+  description: string;
+}
+
+/**
+ * Mengirimkan laporan baru dari sisi Pengguna ke tabel `public.reports` Supabase
+ * agar otomatis masuk ke halaman Report Management Admin (`/admin/reports`).
+ */
+export async function createUserReport(
+  params: CreateUserReportParams
+): Promise<UserReport> {
+  const cleanTitle = params.title.trim();
+  const cleanDescription = params.description.trim();
+
+  if (cleanTitle.length < 3) {
+    throw new Error('Judul laporan minimal 3 karakter.');
+  }
+  if (cleanTitle.length > 200) {
+    throw new Error('Judul laporan maksimal 200 karakter.');
+  }
+  if (cleanDescription.length < 10) {
+    throw new Error('Deskripsi laporan minimal 10 karakter agar mudah ditindaklanjuti.');
+  }
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    throw new Error('Sesi login tidak ditemukan. Silakan masuk kembali.');
+  }
+
+  let reporterName =
+    (typeof user.user_metadata?.full_name === 'string' &&
+      user.user_metadata.full_name.trim()) ||
+    (typeof user.user_metadata?.callsign === 'string' &&
+      user.user_metadata.callsign.trim()) ||
+    (user.email ? user.email.split('@')[0] : 'Pengguna CareFam');
+
+  try {
+    const { data: profileRow } = await supabase
+      .from('profiles')
+      .select('full_name, callsign')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    if (profileRow) {
+      const profileName =
+        (typeof profileRow.full_name === 'string' && profileRow.full_name.trim()) ||
+        (typeof profileRow.callsign === 'string' && profileRow.callsign.trim());
+      if (profileName) {
+        reporterName = profileName;
+      }
+    }
+  } catch {
+    // Gunakan nama dari auth metadata jika query profiles tidak tersedia
+  }
+
+  const insertPayload = {
+    reporter_id: user.id,
+    reporter_name: reporterName.slice(0, 150),
+    reporter_email: user.email ?? null,
+    report_type: params.reportType,
+    title: cleanTitle,
+    description: cleanDescription,
+    status: 'pending' as ReportStatus,
+  };
+
+  const { data, error } = await supabase
+    .from('reports')
+    .insert(insertPayload)
+    .select()
+    .single();
+
+  if (error) {
+    if (error.code === 'PGRST205' || error.message.includes('does not exist')) {
+      const nowIso = new Date().toISOString();
+      const localRecord: UserReport = {
+        id: `local-rep-${Date.now()}`,
+        reporter_id: user.id,
+        reporter_name: insertPayload.reporter_name,
+        reporter_email: insertPayload.reporter_email,
+        report_type: insertPayload.report_type,
+        title: insertPayload.title,
+        description: insertPayload.description,
+        attachment_url: null,
+        status: 'pending',
+        admin_notes: null,
+        handled_by: null,
+        resolved_at: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      localReportsStore = [localRecord, ...localReportsStore];
+      return localRecord;
+    }
+    throw new Error(error.message || 'Gagal mengirimkan laporan ke server.');
+  }
+
+  return data as UserReport;
+}
+
+/**
+ * Mengambil riwayat laporan yang pernah dikirim oleh pengguna yang sedang login.
+ * Memanfaatkan RLS `reports_select_policy` (auth.uid() = reporter_id).
+ */
+export async function getMyReports(): Promise<UserReport[]> {
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return [];
+  }
+
+  const { data, error } = await supabase
+    .from('reports')
+    .select('*')
+    .eq('reporter_id', user.id)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    if (error.code === 'PGRST205' || error.message.includes('does not exist')) {
+      return localReportsStore.filter((item) => item.reporter_id === user.id);
+    }
+    throw new Error(error.message || 'Gagal memuat riwayat laporan Anda.');
+  }
+
+  return (data ?? []) as UserReport[];
+}
+
+/**
  * Menghitung total laporan masuk aktual untuk statistik dashboard.
  */
 export async function getTotalReportsCount(): Promise<number> {

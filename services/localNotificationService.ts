@@ -1,7 +1,7 @@
 // RUBRIK: Modul 6 — Pemberitahuan Lokal, Terjadwal, Personal, & Smart Daily Reminder CareFam
 
 import * as Notifications from 'expo-notifications';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { getSystemSettings } from './systemSettingsService';
 import {
   DEFAULT_DAY_BEFORE_HOUR,
@@ -90,6 +90,153 @@ const SMART_EVENING_PREFIX = 'carefam-smart-evening-';
 const SMART_WEEKLY_PREFIX = 'carefam-smart-weekly-';
 const TEST_DAILY_PREFIX = 'carefam-test-daily-';
 const TEST_DELAYED_PREFIX = 'carefam-test-delayed-';
+
+const FOREGROUND_GUARD_HORIZON_MS = 30 * 60_000;
+const FOREGROUND_GUARD_GRACE_MS = 2_500;
+const DELIVERED_DEDUPE_WINDOW_MS = 90_000;
+
+const foregroundGuardTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const deliveredReminderOccurrences = new Map<string, number>();
+const personalSyncQueueByUser = new Map<string, Promise<unknown>>();
+
+function buildOccurrenceDedupeKey(reminderId: string, offsetKey: string): string {
+  return `${reminderId}::${offsetKey}`;
+}
+
+function pruneOldDeliveredOccurrences(nowMs: number): void {
+  for (const [key, ts] of deliveredReminderOccurrences.entries()) {
+    if (nowMs - ts > 10 * 60_000) {
+      deliveredReminderOccurrences.delete(key);
+    }
+  }
+}
+
+function wasOccurrenceRecentlyDelivered(
+  reminderId: string,
+  offsetKey: string,
+  nowMs: number = Date.now()
+): boolean {
+  pruneOldDeliveredOccurrences(nowMs);
+  const ts = deliveredReminderOccurrences.get(
+    buildOccurrenceDedupeKey(reminderId, offsetKey)
+  );
+  return typeof ts === 'number' && nowMs - ts < DELIVERED_DEDUPE_WINDOW_MS;
+}
+
+/**
+ * Mencatat bahwa notifikasi pengingat sudah diterima dari OS agar foreground exact-time
+ * fallback tidak pernah mengirim notifikasi duplikat.
+ */
+export function markReminderNotificationDelivered(data: unknown): void {
+  if (!data || typeof data !== 'object') return;
+  const record = data as Record<string, unknown>;
+  const reminderId =
+    typeof record.reminderId === 'string' ? record.reminderId.trim() : '';
+  if (!reminderId) return;
+  const offsetKey =
+    typeof record.offsetKey === 'string' && record.offsetKey.trim()
+      ? record.offsetKey.trim()
+      : 'at_time';
+  const nowMs = Date.now();
+  pruneOldDeliveredOccurrences(nowMs);
+  deliveredReminderOccurrences.set(
+    buildOccurrenceDedupeKey(reminderId, offsetKey),
+    nowMs
+  );
+}
+
+function clearForegroundGuardTimerById(identifier: string): void {
+  const existing = foregroundGuardTimers.get(identifier);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    foregroundGuardTimers.delete(identifier);
+  }
+}
+
+function clearForegroundGuardTimersByPrefix(prefix: string): void {
+  for (const [key, timer] of foregroundGuardTimers.entries()) {
+    if (key === prefix || key.startsWith(prefix)) {
+      clearTimeout(timer);
+      foregroundGuardTimers.delete(key);
+    }
+  }
+}
+
+function runSerializedPersonalSync<T>(
+  userId: string,
+  task: () => Promise<T>
+): Promise<T> {
+  const scopeKey = sanitizeUserScope(userId);
+  const previous = personalSyncQueueByUser.get(scopeKey) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  const settled = next.then(
+    () => undefined,
+    () => undefined
+  );
+  personalSyncQueueByUser.set(scopeKey, settled);
+  void settled.finally(() => {
+    if (personalSyncQueueByUser.get(scopeKey) === settled) {
+      personalSyncQueueByUser.delete(scopeKey);
+    }
+  });
+  return next;
+}
+
+function resolveNextFireDateForSpec(
+  spec: PersonalReminderTriggerSpec,
+  now: Date
+): Date | null {
+  if (spec.triggerType === 'date') {
+    if (!spec.date || spec.date.getTime() <= now.getTime()) return null;
+    return spec.date;
+  }
+
+  if (
+    spec.triggerType === 'daily' &&
+    spec.hour !== undefined &&
+    spec.minute !== undefined
+  ) {
+    const candidate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      spec.hour,
+      spec.minute,
+      0,
+      0
+    );
+    if (candidate.getTime() <= now.getTime()) {
+      candidate.setDate(candidate.getDate() + 1);
+    }
+    return candidate;
+  }
+
+  if (
+    spec.triggerType === 'weekly' &&
+    spec.weekday !== undefined &&
+    spec.hour !== undefined &&
+    spec.minute !== undefined
+  ) {
+    const targetDay = (spec.weekday - 1 + 7) % 7; // Expo 1=Min..7=Sab -> JS 0..6
+    const candidate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      spec.hour,
+      spec.minute,
+      0,
+      0
+    );
+    const dayDiff = (targetDay - candidate.getDay() + 7) % 7;
+    candidate.setDate(candidate.getDate() + dayDiff);
+    if (candidate.getTime() <= now.getTime()) {
+      candidate.setDate(candidate.getDate() + 7);
+    }
+    return candidate;
+  }
+
+  return null;
+}
 
 export type ReminderCategory =
   | 'medical_review'
@@ -449,6 +596,7 @@ export async function scheduleDailyTestNotificationAsync(
     ...(Platform.OS === 'android' && isChannelReady
       ? { channelId: LOCAL_REMINDER_CHANNEL_ID }
       : {}),
+    ...(Platform.OS === 'android' ? { delivery: 'alarmClock' as const } : {}),
   };
 
   return Notifications.scheduleNotificationAsync({
@@ -790,6 +938,8 @@ export async function cancelPersonalReminderNotificationAsync(
   if (Platform.OS === 'web' || !userId.trim() || !reminderId.trim()) return;
 
   const baseId = getPersonalReminderNotificationId(userId, reminderId);
+  clearForegroundGuardTimerById(baseId);
+  clearForegroundGuardTimersByPrefix(`${baseId}::`);
   await cancelNotificationSafeAsync(baseId);
 
   try {
@@ -799,6 +949,7 @@ export async function cancelPersonalReminderNotificationAsync(
         req.identifier === baseId || req.identifier.startsWith(`${baseId}::`)
     );
     for (const req of matching) {
+      clearForegroundGuardTimerById(req.identifier);
       await cancelNotificationSafeAsync(req.identifier);
     }
   } catch {
@@ -819,6 +970,370 @@ export async function cancelPersonalReminderNotificationAsync(
   }
 }
 
+export type PersonalReminderSyncReason =
+  | 'scheduled'
+  | 'unsupported_platform'
+  | 'not_personal'
+  | 'inactive_or_completed'
+  | 'permission_denied'
+  | 'no_future_trigger'
+  | 'error';
+
+export interface PersonalReminderSyncResult {
+  scheduled: boolean;
+  reason: PersonalReminderSyncReason;
+  nextTriggerDate: Date | null;
+  errorMessage?: string;
+}
+
+function scheduleForegroundExactFallbackTimer(params: {
+  identifier: string;
+  reminderId: string;
+  spec: PersonalReminderTriggerSpec;
+  nextFireDate: Date;
+  notifTitle: string;
+  payload: LocalReminderPayload;
+  targetChannelId: string;
+  isChannelReady: boolean;
+  rescheduleRecurringTrigger?: Notifications.DailyTriggerInput | Notifications.WeeklyTriggerInput;
+}): void {
+  const {
+    identifier,
+    reminderId,
+    spec,
+    nextFireDate,
+    notifTitle,
+    payload,
+    targetChannelId,
+    isChannelReady,
+    rescheduleRecurringTrigger,
+  } = params;
+
+  clearForegroundGuardTimerById(identifier);
+
+  const delayMs = nextFireDate.getTime() - Date.now();
+  if (delayMs <= 0 || delayMs > FOREGROUND_GUARD_HORIZON_MS) {
+    return;
+  }
+
+  const timer = setTimeout(() => {
+    foregroundGuardTimers.delete(identifier);
+
+    // Hanya jalankan fallback saat aplikasi aktif di foreground;
+    // pada background/terkunci pengiriman ditangani AlarmManager OS.
+    if (AppState.currentState !== 'active') {
+      return;
+    }
+
+    if (wasOccurrenceRecentlyDelivered(reminderId, spec.offsetKey)) {
+      return;
+    }
+
+    deliveredReminderOccurrences.set(
+      buildOccurrenceDedupeKey(reminderId, spec.offsetKey),
+      Date.now()
+    );
+
+    void (async () => {
+      try {
+        // Batalkan alarm OS yang tertunda agar tidak berbunyi dobel beberapa menit kemudian
+        await cancelNotificationSafeAsync(identifier);
+
+        // Untuk jadwal berulang (harian/mingguan), jadwalkan ulang agar berpindah ke siklus berikutnya
+        if (rescheduleRecurringTrigger) {
+          await Notifications.scheduleNotificationAsync({
+            identifier,
+            content: {
+              title: notifTitle,
+              body: spec.body,
+              sound: true,
+              priority: Notifications.AndroidNotificationPriority.HIGH,
+              interruptionLevel: 'active',
+              data: payload,
+            },
+            trigger: rescheduleRecurringTrigger,
+          });
+        }
+
+        // Tampilkan notifikasi lokal segera di waktu eksak
+        await Notifications.scheduleNotificationAsync({
+          content: {
+            title: notifTitle,
+            body: spec.body,
+            sound: true,
+            priority: Notifications.AndroidNotificationPriority.HIGH,
+            interruptionLevel: 'active',
+            data: payload,
+          },
+          trigger:
+            Platform.OS === 'android' && isChannelReady
+              ? { channelId: targetChannelId }
+              : null,
+        });
+      } catch {
+        // Abaikan bila runtime sedang ditutup
+      }
+    })();
+  }, delayMs + FOREGROUND_GUARD_GRACE_MS);
+
+  foregroundGuardTimers.set(identifier, timer);
+}
+
+async function syncPersonalReminderNotificationInternalAsync(
+  userId: string,
+  item: HealthReminderItem,
+  requestPermission = false
+): Promise<PersonalReminderSyncResult> {
+  if (Platform.OS === 'web' || !userId.trim()) {
+    return {
+      scheduled: false,
+      reason: 'unsupported_platform',
+      nextTriggerDate: null,
+    };
+  }
+
+  // Batalkan seluruh offset lama milik pengingat ini sebelum menyusun ulang
+  await cancelPersonalReminderNotificationAsync(userId, item.id);
+
+  // Pengingat keluarga menggunakan remote push server-side sebagai mekanisme utama
+  // agar tidak pernah terduplikasi dengan local notification.
+  if (item.scope !== 'personal' || item.userId !== userId) {
+    return {
+      scheduled: false,
+      reason: 'not_personal',
+      nextTriggerDate: null,
+    };
+  }
+
+  const currentStatus = computeHealthReminderStatus(item);
+  if (!item.isActive || (item.frequency === 'once' && currentStatus === 'completed')) {
+    return {
+      scheduled: false,
+      reason: 'inactive_or_completed',
+      nextTriggerDate: null,
+    };
+  }
+
+  const permission = requestPermission
+    ? await ensureNotificationPermissionAsync()
+    : await getNotificationPermissionStateAsync();
+
+  if (!permission.granted) {
+    return {
+      scheduled: false,
+      reason: 'permission_denied',
+      nextTriggerDate: null,
+    };
+  }
+
+  const now = new Date();
+  const specs = computePersonalReminderTriggerSpecs(item, now);
+  if (specs.length === 0) {
+    return {
+      scheduled: false,
+      reason: 'no_future_trigger',
+      nextTriggerDate: null,
+    };
+  }
+
+  const isChannelReady = await ensureLocalNotificationChannelAsync();
+  const targetChannelId = resolveReminderChannelId(item.category);
+  const isCheckupCategory = targetChannelId === CHECKUP_SCHEDULE_CHANNEL_ID;
+  const channelField =
+    Platform.OS === 'android' && isChannelReady
+      ? { channelId: targetChannelId }
+      : {};
+  const androidDeliveryField =
+    Platform.OS === 'android' ? { delivery: 'alarmClock' as const } : {};
+  const notifTitle = isCheckupCategory
+    ? `Jadwal Kontrol: ${item.title}`
+    : item.title;
+
+  let scheduledCount = 0;
+  let earliestNextTrigger: Date | null = null;
+
+  try {
+    for (const spec of specs) {
+      const identifier = getPersonalReminderOffsetNotificationId(
+        userId,
+        item.id,
+        spec.offsetKey,
+        spec.instanceKey
+      );
+
+      const payload: LocalReminderPayload = {
+        type: 'health_reminder',
+        screen: 'health-reminder',
+        reminderKind: 'personal',
+        category: item.category,
+        reminderId: item.id,
+        offsetKey: spec.offsetKey,
+      };
+
+      const nextFireDate = resolveNextFireDateForSpec(spec, new Date());
+
+      if (spec.triggerType === 'daily' && spec.hour !== undefined && spec.minute !== undefined) {
+        const trigger: Notifications.DailyTriggerInput = {
+          type: Notifications.SchedulableTriggerInputTypes.DAILY,
+          hour: spec.hour,
+          minute: spec.minute,
+          ...channelField,
+          ...androidDeliveryField,
+        };
+        await Notifications.scheduleNotificationAsync({
+          identifier,
+          content: {
+            title: notifTitle,
+            body: spec.body,
+            sound: true,
+            priority: Notifications.AndroidNotificationPriority.HIGH,
+            interruptionLevel: 'active',
+            data: payload,
+          },
+          trigger,
+        });
+        scheduledCount += 1;
+        if (nextFireDate) {
+          if (!earliestNextTrigger || nextFireDate.getTime() < earliestNextTrigger.getTime()) {
+            earliestNextTrigger = nextFireDate;
+          }
+          scheduleForegroundExactFallbackTimer({
+            identifier,
+            reminderId: item.id,
+            spec,
+            nextFireDate,
+            notifTitle,
+            payload,
+            targetChannelId,
+            isChannelReady,
+            rescheduleRecurringTrigger: trigger,
+          });
+        }
+        continue;
+      }
+
+      if (
+        spec.triggerType === 'weekly' &&
+        spec.weekday !== undefined &&
+        spec.hour !== undefined &&
+        spec.minute !== undefined
+      ) {
+        const trigger: Notifications.WeeklyTriggerInput = {
+          type: Notifications.SchedulableTriggerInputTypes.WEEKLY,
+          weekday: spec.weekday,
+          hour: spec.hour,
+          minute: spec.minute,
+          ...channelField,
+          ...androidDeliveryField,
+        };
+        await Notifications.scheduleNotificationAsync({
+          identifier,
+          content: {
+            title: notifTitle,
+            body: spec.body,
+            sound: true,
+            priority: Notifications.AndroidNotificationPriority.HIGH,
+            interruptionLevel: 'active',
+            data: payload,
+          },
+          trigger,
+        });
+        scheduledCount += 1;
+        if (nextFireDate) {
+          if (!earliestNextTrigger || nextFireDate.getTime() < earliestNextTrigger.getTime()) {
+            earliestNextTrigger = nextFireDate;
+          }
+          scheduleForegroundExactFallbackTimer({
+            identifier,
+            reminderId: item.id,
+            spec,
+            nextFireDate,
+            notifTitle,
+            payload,
+            targetChannelId,
+            isChannelReady,
+            rescheduleRecurringTrigger: trigger,
+          });
+        }
+        continue;
+      }
+
+      if (spec.triggerType === 'date' && spec.date && spec.date.getTime() > Date.now()) {
+        const trigger: Notifications.DateTriggerInput = {
+          type: Notifications.SchedulableTriggerInputTypes.DATE,
+          date: spec.date,
+          ...channelField,
+          ...androidDeliveryField,
+        };
+        await Notifications.scheduleNotificationAsync({
+          identifier,
+          content: {
+            title: notifTitle,
+            body: spec.body,
+            sound: true,
+            priority: Notifications.AndroidNotificationPriority.HIGH,
+            interruptionLevel: 'active',
+            data: payload,
+          },
+          trigger,
+        });
+        scheduledCount += 1;
+        if (!earliestNextTrigger || spec.date.getTime() < earliestNextTrigger.getTime()) {
+          earliestNextTrigger = spec.date;
+        }
+        scheduleForegroundExactFallbackTimer({
+          identifier,
+          reminderId: item.id,
+          spec,
+          nextFireDate: spec.date,
+          notifTitle,
+          payload,
+          targetChannelId,
+          isChannelReady,
+        });
+      }
+    }
+  } catch (err: unknown) {
+    return {
+      scheduled: false,
+      reason: 'error',
+      nextTriggerDate: null,
+      errorMessage:
+        err instanceof Error
+          ? err.message
+          : 'Gagal menjadwalkan notifikasi pada perangkat.',
+    };
+  }
+
+  return {
+    scheduled: scheduledCount > 0,
+    reason: scheduledCount > 0 ? 'scheduled' : 'no_future_trigger',
+    nextTriggerDate: earliestNextTrigger,
+  };
+}
+
+/**
+ * Menjadwalkan atau membatalkan seluruh offset notifikasi untuk satu pengingat pribadi
+ * secara terserialisasi & idempotent, mengembalikan rincian hasil beserta waktu pemicu terdekat.
+ */
+export async function syncPersonalReminderNotificationDetailedAsync(
+  userId: string,
+  item: HealthReminderItem,
+  requestPermission = false
+): Promise<PersonalReminderSyncResult> {
+  if (Platform.OS === 'web' || !userId.trim()) {
+    return {
+      scheduled: false,
+      reason: 'unsupported_platform',
+      nextTriggerDate: null,
+    };
+  }
+
+  return runSerializedPersonalSync(userId, () =>
+    syncPersonalReminderNotificationInternalAsync(userId, item, requestPermission)
+  );
+}
+
 /**
  * Menjadwalkan atau membatalkan seluruh offset notifikasi untuk satu pengingat pribadi
  * secara idempotent (membatalkan seluruh jadwal lama pengingat ini terlebih dahulu agar
@@ -829,142 +1344,12 @@ export async function syncPersonalReminderNotificationAsync(
   item: HealthReminderItem,
   requestPermission = false
 ): Promise<boolean> {
-  if (Platform.OS === 'web' || !userId.trim()) {
-    return false;
-  }
-
-  // Batalkan seluruh offset lama milik pengingat ini sebelum menyusun ulang
-  await cancelPersonalReminderNotificationAsync(userId, item.id);
-
-  // Pengingat keluarga menggunakan remote push server-side sebagai mekanisme utama
-  // agar tidak pernah terduplikasi dengan local notification.
-  if (item.scope !== 'personal' || item.userId !== userId) {
-    return false;
-  }
-
-  const currentStatus = computeHealthReminderStatus(item);
-  if (!item.isActive || (item.frequency === 'once' && currentStatus === 'completed')) {
-    return false;
-  }
-
-  const permission = requestPermission
-    ? await ensureNotificationPermissionAsync()
-    : await getNotificationPermissionStateAsync();
-
-  if (!permission.granted) {
-    return false;
-  }
-
-  const specs = computePersonalReminderTriggerSpecs(item, new Date());
-  if (specs.length === 0) {
-    return false;
-  }
-
-  const isChannelReady = await ensureLocalNotificationChannelAsync();
-  const targetChannelId = resolveReminderChannelId(item.category);
-  const isCheckupCategory = targetChannelId === CHECKUP_SCHEDULE_CHANNEL_ID;
-  const channelField =
-    Platform.OS === 'android' && isChannelReady
-      ? { channelId: targetChannelId }
-      : {};
-  const notifTitle = isCheckupCategory
-    ? `Jadwal Kontrol: ${item.title}`
-    : item.title;
-
-  let scheduledCount = 0;
-
-  for (const spec of specs) {
-    const identifier = getPersonalReminderOffsetNotificationId(
-      userId,
-      item.id,
-      spec.offsetKey,
-      spec.instanceKey
-    );
-
-    const payload: LocalReminderPayload = {
-      type: 'health_reminder',
-      screen: 'health-reminder',
-      reminderKind: 'personal',
-      category: item.category,
-      reminderId: item.id,
-      offsetKey: spec.offsetKey,
-    };
-
-    if (spec.triggerType === 'daily' && spec.hour !== undefined && spec.minute !== undefined) {
-      const trigger: Notifications.DailyTriggerInput = {
-        type: Notifications.SchedulableTriggerInputTypes.DAILY,
-        hour: spec.hour,
-        minute: spec.minute,
-        ...channelField,
-      };
-      await Notifications.scheduleNotificationAsync({
-        identifier,
-        content: {
-          title: notifTitle,
-          body: spec.body,
-          sound: true,
-          priority: Notifications.AndroidNotificationPriority.HIGH,
-          interruptionLevel: 'active',
-          data: payload,
-        },
-        trigger,
-      });
-      scheduledCount += 1;
-      continue;
-    }
-
-    if (
-      spec.triggerType === 'weekly' &&
-      spec.weekday !== undefined &&
-      spec.hour !== undefined &&
-      spec.minute !== undefined
-    ) {
-      const trigger: Notifications.WeeklyTriggerInput = {
-        type: Notifications.SchedulableTriggerInputTypes.WEEKLY,
-        weekday: spec.weekday,
-        hour: spec.hour,
-        minute: spec.minute,
-        ...channelField,
-      };
-      await Notifications.scheduleNotificationAsync({
-        identifier,
-        content: {
-          title: notifTitle,
-          body: spec.body,
-          sound: true,
-          priority: Notifications.AndroidNotificationPriority.HIGH,
-          interruptionLevel: 'active',
-          data: payload,
-        },
-        trigger,
-      });
-      scheduledCount += 1;
-      continue;
-    }
-
-    if (spec.triggerType === 'date' && spec.date && spec.date.getTime() > Date.now()) {
-      const trigger: Notifications.DateTriggerInput = {
-        type: Notifications.SchedulableTriggerInputTypes.DATE,
-        date: spec.date,
-        ...channelField,
-      };
-      await Notifications.scheduleNotificationAsync({
-        identifier,
-        content: {
-          title: notifTitle,
-          body: spec.body,
-          sound: true,
-          priority: Notifications.AndroidNotificationPriority.HIGH,
-          interruptionLevel: 'active',
-          data: payload,
-        },
-        trigger,
-      });
-      scheduledCount += 1;
-    }
-  }
-
-  return scheduledCount > 0;
+  const result = await syncPersonalReminderNotificationDetailedAsync(
+    userId,
+    item,
+    requestPermission
+  );
+  return result.scheduled;
 }
 
 export async function syncAllPersonalReminderNotificationsAsync(
@@ -974,51 +1359,62 @@ export async function syncAllPersonalReminderNotificationsAsync(
 ): Promise<void> {
   if (Platform.OS === 'web' || !userId.trim()) return;
 
-  const isAuthoritative = options.isAuthoritative === true;
-  const userPersonalPrefix = `${PERSONAL_REMINDER_PREFIX}${sanitizeUserScope(userId)}-`;
+  await runSerializedPersonalSync(userId, async () => {
+    const isAuthoritative = options.isAuthoritative === true;
+    const userPersonalPrefix = `${PERSONAL_REMINDER_PREFIX}${sanitizeUserScope(userId)}-`;
 
-  // 1. Pembersihan orphan local notification HANYA saat hasil dari server otoritatif
-  //    (menghapus jadwal lokal yang sudah dihapus di DB, dinonaktifkan, hilang akses, atau beralih ke family remote push)
-  if (isAuthoritative) {
-    const activePersonalBaseIds = new Set<string>();
-    for (const item of items) {
-      if (
-        item.scope === 'personal' &&
-        item.userId === userId &&
-        item.isActive &&
-        !(item.frequency === 'once' && computeHealthReminderStatus(item) === 'completed')
-      ) {
-        activePersonalBaseIds.add(
-          getPersonalReminderNotificationId(userId, item.id)
-        );
-      }
-    }
-
-    try {
-      const allScheduled = await Notifications.getAllScheduledNotificationsAsync();
-      for (const req of allScheduled) {
-        if (!req.identifier.startsWith(userPersonalPrefix)) continue;
-        const baseId = req.identifier.split('::')[0];
-        if (!activePersonalBaseIds.has(baseId)) {
-          await cancelNotificationSafeAsync(req.identifier);
+    // 1. Pembersihan orphan local notification HANYA saat hasil dari server otoritatif
+    //    (menghapus jadwal lokal yang sudah dihapus di DB, dinonaktifkan, hilang akses, atau beralih ke family remote push)
+    if (isAuthoritative) {
+      const activePersonalBaseIds = new Set<string>();
+      for (const item of items) {
+        if (
+          item.scope === 'personal' &&
+          item.userId === userId &&
+          item.isActive &&
+          !(item.frequency === 'once' && computeHealthReminderStatus(item) === 'completed')
+        ) {
+          activePersonalBaseIds.add(
+            getPersonalReminderNotificationId(userId, item.id)
+          );
         }
       }
-    } catch {
-      // Abaikan bila OS gagal mengembalikan daftar terjadwal
-    }
-  }
 
-  const perm = await getNotificationPermissionStateAsync();
-  if (!perm.granted) return;
+      try {
+        const allScheduled = await Notifications.getAllScheduledNotificationsAsync();
+        for (const req of allScheduled) {
+          if (!req.identifier.startsWith(userPersonalPrefix)) continue;
+          const baseId = req.identifier.split('::')[0];
+          if (!activePersonalBaseIds.has(baseId)) {
+            clearForegroundGuardTimerById(req.identifier);
+            await cancelNotificationSafeAsync(req.identifier);
+          }
+        }
+      } catch {
+        // Abaikan bila OS gagal mengembalikan daftar terjadwal
+      }
 
-  // 2. Sinkronkan pengingat pribadi milik user (pengingat family akan otomatis dibatalkan jadwal lokal lamanya)
-  for (const item of items) {
-    try {
-      await syncPersonalReminderNotificationAsync(userId, item, false);
-    } catch {
-      // Lanjutkan ke jadwal berikutnya bila satu jadwal gagal
+      for (const timerKey of Array.from(foregroundGuardTimers.keys())) {
+        if (!timerKey.startsWith(userPersonalPrefix)) continue;
+        const baseId = timerKey.split('::')[0];
+        if (!activePersonalBaseIds.has(baseId)) {
+          clearForegroundGuardTimerById(timerKey);
+        }
+      }
     }
-  }
+
+    const perm = await getNotificationPermissionStateAsync();
+    if (!perm.granted) return;
+
+    // 2. Sinkronkan pengingat pribadi milik user (pengingat family akan otomatis dibatalkan jadwal lokal lamanya)
+    for (const item of items) {
+      try {
+        await syncPersonalReminderNotificationInternalAsync(userId, item, false);
+      } catch {
+        // Lanjutkan ke jadwal berikutnya bila satu jadwal gagal
+      }
+    }
+  });
 }
 
 let inFlightUserSync: { userId: string; promise: Promise<void> } | null = null;
@@ -1332,6 +1728,7 @@ export async function clearUserScopedLocalNotificationsAsync(
   if (Platform.OS === 'web' || !userId.trim()) return;
 
   const scope = sanitizeUserScope(userId);
+  clearForegroundGuardTimersByPrefix(`${PERSONAL_REMINDER_PREFIX}${scope}-`);
   const ownedPrefixes = [
     `${PERSONAL_REMINDER_PREFIX}${scope}-`,
     `${SMART_MORNING_PREFIX}${scope}`,

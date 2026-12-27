@@ -2,7 +2,9 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   KeyboardAvoidingView,
+  LayoutChangeEvent,
   Modal,
   Platform,
   Pressable,
@@ -116,13 +118,77 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
   const { width: windowWidth, height: windowHeight, fontScale } =
     useWindowDimensions();
 
+  const [backdropHeight, setBackdropHeight] = useState<number>(0);
+  const [keyboardHeight, setKeyboardHeight] = useState<number>(0);
+  const fullBackdropHeightRef = React.useRef<number>(0);
+
+  useEffect(() => {
+    if (!visible) {
+      setKeyboardHeight(0);
+      return;
+    }
+    if (Platform.OS === 'web') return;
+
+    const showEvent =
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent =
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const showSub = Keyboard.addListener(showEvent, (event) => {
+      setKeyboardHeight(event.endCoordinates?.height ?? 0);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, [visible]);
+
+  const handleBackdropLayout = (event: LayoutChangeEvent) => {
+    const nextHeight = event.nativeEvent.layout.height;
+    if (nextHeight <= 0) return;
+    setBackdropHeight(nextHeight);
+    if (keyboardHeight === 0) {
+      fullBackdropHeightRef.current = Math.max(
+        fullBackdropHeightRef.current,
+        nextHeight
+      );
+    }
+  };
+
   const isWideLayout = windowWidth >= 600 && fontScale <= 1.15;
   const isCompactWidth = windowWidth < 360 || fontScale > 1.15;
   const horizontalPad = isCompactWidth ? 16 : 20;
-  const sheetMaxHeight = Math.max(
-    420,
-    Math.min(windowHeight * 0.92, Platform.OS === 'web' ? 780 : windowHeight * 0.92)
-  );
+  const isKeyboardVisible = keyboardHeight > 0;
+
+  // Pada Android, Modal sering otomatis mengecil (adjustResize) saat keyboard tampil.
+  // Deteksi apakah Modal sudah mengecil agar tidak terjadi penyusutan ganda (double-shrink).
+  const androidWindowAlreadyResized =
+    Platform.OS === 'android' &&
+    isKeyboardVisible &&
+    fullBackdropHeightRef.current > 0 &&
+    backdropHeight > 0 &&
+    fullBackdropHeightRef.current - backdropHeight > keyboardHeight * 0.35;
+
+  const extraAndroidBottomPad =
+    Platform.OS === 'android' &&
+    isKeyboardVisible &&
+    !androidWindowAlreadyResized
+      ? keyboardHeight
+      : 0;
+
+  const measuredHeight = backdropHeight > 0 ? backdropHeight : windowHeight;
+  const usableHeight = Math.max(260, measuredHeight - extraAndroidBottomPad);
+  const topClearance = Math.max(insets.top + 12, 24);
+  const maxAvailableSheetHeight = Math.max(240, usableHeight - topClearance);
+  const sheetHeight = isWideLayout
+    ? Math.min(maxAvailableSheetHeight, 780)
+    : isKeyboardVisible
+      ? maxAvailableSheetHeight
+      : Math.min(maxAvailableSheetHeight, Math.round(usableHeight * 0.92));
 
   const [title, setTitle] = useState('');
   const [audienceChoice, setAudienceChoice] = useState<AudienceChoice>('self');
@@ -221,10 +287,11 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
       );
       setNotes(initialItem.notes ?? '');
     } else {
+      const defaultTarget = new Date(Date.now() + 2 * 60_000);
       const prefillDate =
         initialDate && parseLocalDate(initialDate)
           ? initialDate
-          : getLocalDateString();
+          : getLocalDateString(defaultTarget);
       setTitle('');
       setAudienceChoice('self');
       setSelectedFamilyId(defaultGroupId);
@@ -233,8 +300,8 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
       setFamilyMemberName('Pribadi');
       setCategory('medication');
       setDateStr(prefillDate);
-      setHour(8);
-      setMinute(0);
+      setHour(defaultTarget.getHours());
+      setMinute(defaultTarget.getMinutes());
       setFrequency(initialDate ? 'once' : 'daily');
       setSelectedOffsets([...DEFAULT_NOTIFICATION_OFFSETS]);
       setDayBeforeHour(DEFAULT_DAY_BEFORE_HOUR);
@@ -422,12 +489,13 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <KeyboardAvoidingView
+      <View
+        onLayout={handleBackdropLayout}
         style={[
           styles.backdrop,
           isWideLayout && styles.backdropCentered,
+          extraAndroidBottomPad > 0 && { paddingBottom: extraAndroidBottomPad },
         ]}
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
         <Pressable
           style={styles.backdropDismiss}
@@ -435,13 +503,20 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
           accessibilityLabel="Tutup jendela pengingat"
         />
 
-        <View
+        <KeyboardAvoidingView
           style={[
-            styles.sheetContainer,
-            isWideLayout && styles.sheetContainerWide,
-            { maxHeight: sheetMaxHeight },
+            styles.sheetWrapper,
+            isWideLayout && styles.sheetWrapperWide,
           ]}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         >
+          <View
+            style={[
+              styles.sheetContainer,
+              isWideLayout && styles.sheetContainerWide,
+              { height: sheetHeight },
+            ]}
+          >
           {/* Header Tetap */}
           <View style={[styles.sheetHeaderWrap, { paddingHorizontal: horizontalPad }]}>
             <View style={styles.sheetHandle} />
@@ -1150,7 +1225,9 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
               styles.sheetFooter,
               {
                 paddingHorizontal: horizontalPad,
-                paddingBottom: Math.max(insets.bottom + 14, 18),
+                paddingBottom: isKeyboardVisible
+                  ? 10
+                  : Math.max(insets.bottom + 14, 18),
               },
             ]}
           >
@@ -1176,8 +1253,9 @@ export const ReminderFormSheet: React.FC<ReminderFormSheetProps> = ({
               )}
             </Pressable>
           </View>
-        </View>
-      </KeyboardAvoidingView>
+          </View>
+        </KeyboardAvoidingView>
+      </View>
     </Modal>
   );
 };
@@ -1200,13 +1278,18 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
   },
+  sheetWrapper: {
+    width: '100%',
+  },
+  sheetWrapperWide: {
+    maxWidth: 560,
+  },
   sheetContainer: {
     width: '100%',
     backgroundColor: '#FFFFFF',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     overflow: 'hidden',
-    flexShrink: 1,
   },
   sheetContainerWide: {
     maxWidth: 560,
@@ -1263,8 +1346,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   scrollArea: {
-    flexGrow: 0,
-    flexShrink: 1,
+    flex: 1,
+    minHeight: 0,
   },
   formScroll: {
     paddingTop: 14,

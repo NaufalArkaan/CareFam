@@ -555,11 +555,16 @@ export default function FamilyManagementScreen() {
         await transferFamilyOwnership(familyId, targetUserId);
         void triggerSuccessHaptic();
         setIsTransferPanelOpen(false);
+        const successMsg = `Kepemilikan grup berhasil dialihkan ke ${targetMember.name}.`;
         setGroupFeedback({
           type: 'success',
-          text: `Kepemilikan grup berhasil dialihkan ke ${targetMember.name}.`,
+          text: successMsg,
         });
         await loadMembersFromDb(true);
+        if (!isGroupModalOpen) {
+          if (Platform.OS === 'web') window.alert(successMsg);
+          else Alert.alert('Berhasil', successMsg);
+        }
       } catch (err: unknown) {
         void triggerErrorHaptic();
         const msg =

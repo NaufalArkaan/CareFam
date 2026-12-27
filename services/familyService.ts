@@ -704,6 +704,8 @@ export async function transferFamilyOwnership(
       )
     );
   }
+
+  notifyFamilyMembershipChanged();
 }
 
 export async function removeFamilyMemberFromGroup(

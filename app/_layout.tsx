@@ -18,6 +18,7 @@ import {
   clearUserScopedLocalNotificationsAsync,
   configureForegroundNotificationHandler,
   ensureAllCareFamNotificationChannelsAsync,
+  markReminderNotificationDelivered,
   syncHealthRemindersForUserAsync,
 } from "../services/localNotificationService";
 import {
@@ -202,6 +203,7 @@ function RootNavigation() {
     // 1. Foreground: notifikasi tiba saat aplikasi aktif (tampilan banner diatur handler Naufal)
     const receivedSub = Notifications.addNotificationReceivedListener(
       (notification) => {
+        markReminderNotificationDelivered(notification.request.content.data);
         recordIncomingNotification(notification, "foreground");
       }
     );
@@ -381,6 +383,10 @@ function RootNavigation() {
         <Stack.Screen
           name="push-notifications"
           options={{ title: "Push Notification" }}
+        />
+        <Stack.Screen
+          name="reports"
+          options={{ title: "Laporan & Bantuan" }}
         />
 
         {/* Fitur Family Management (Modul 2) */}

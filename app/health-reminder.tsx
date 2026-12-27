@@ -46,6 +46,7 @@ import {
   NotificationPermissionState,
   syncAllPersonalReminderNotificationsAsync,
   syncPersonalReminderNotificationAsync,
+  syncPersonalReminderNotificationDetailedAsync,
   syncSmartDailyRemindersAsync,
 } from '../services/localNotificationService';
 import { reminderColors, styles } from '../styles/userHealthReminder.styles';
@@ -369,7 +370,7 @@ export default function HealthReminderScreen() {
       setReminders(nextList);
       setIsFormVisible(false);
 
-      const scheduled = await syncPersonalReminderNotificationAsync(
+      const syncResult = await syncPersonalReminderNotificationDetailedAsync(
         activeUserId,
         savedItem,
         savedItem.scope === 'personal'
@@ -386,16 +387,63 @@ export default function HealthReminderScreen() {
       });
 
       void triggerSuccessHaptic();
-      showFeedback(
-        'info',
-        formMode === 'edit'
-          ? 'Pengingat kesehatan diperbarui.'
-          : savedItem.scope === 'family'
-            ? 'Pengingat keluarga berhasil disimpan.'
-            : scheduled || Platform.OS === 'web'
-              ? 'Pengingat pribadi berhasil ditambahkan.'
-              : 'Pengingat tersimpan. Aktifkan izin notifikasi agar pengingat berbunyi.'
-      );
+
+      if (savedItem.scope === 'family') {
+        showFeedback(
+          'info',
+          formMode === 'edit'
+            ? 'Pengingat keluarga diperbarui.'
+            : 'Pengingat keluarga berhasil disimpan.'
+        );
+      } else if (Platform.OS === 'web') {
+        showFeedback(
+          'info',
+          formMode === 'edit'
+            ? 'Pengingat kesehatan diperbarui.'
+            : 'Pengingat pribadi berhasil ditambahkan.'
+        );
+      } else if (syncResult.scheduled && syncResult.nextTriggerDate) {
+        const hh = syncResult.nextTriggerDate
+          .getHours()
+          .toString()
+          .padStart(2, '0');
+        const mm = syncResult.nextTriggerDate
+          .getMinutes()
+          .toString()
+          .padStart(2, '0');
+        const fireDateStr = getLocalDateString(syncResult.nextTriggerDate);
+        const todayDateStr = getLocalDateString();
+        const dayHint =
+          fireDateStr === todayDateStr
+            ? 'hari ini'
+            : formatShortIndonesianDate(fireDateStr);
+        showFeedback(
+          'info',
+          `${formMode === 'edit' ? 'Pengingat diperbarui' : 'Pengingat ditambahkan'}. Notifikasi dijadwalkan ${dayHint} pukul ${hh}:${mm}.`
+        );
+      } else if (syncResult.reason === 'permission_denied') {
+        showFeedback(
+          'error',
+          'Pengingat tersimpan. Aktifkan izin notifikasi perangkat agar pengingat berbunyi.'
+        );
+      } else if (syncResult.reason === 'no_future_trigger') {
+        showFeedback(
+          'error',
+          'Pengingat tersimpan, namun waktu jadwal sudah terlewat sehingga notifikasi tidak dijadwalkan.'
+        );
+      } else if (syncResult.reason === 'error') {
+        showFeedback(
+          'error',
+          `Pengingat tersimpan, tetapi gagal menjadwalkan notifikasi: ${syncResult.errorMessage ?? 'kesalahan perangkat'}`
+        );
+      } else {
+        showFeedback(
+          'info',
+          formMode === 'edit'
+            ? 'Pengingat kesehatan diperbarui.'
+            : 'Pengingat pribadi berhasil ditambahkan.'
+        );
+      }
     } finally {
       setIsSubmitting(false);
     }
