@@ -1,13 +1,38 @@
-# Learn more https://docs.github.com/en/get-started/ignoring-files
+# ==========================================
+# CAREFAM - GITIGNORE
+# ==========================================
 
-# dependencies
+# Dependencies
 node_modules/
 
-# Expo
+# Expo & Build Output
 .expo/
+.expo-shared/
 dist/
 web-build/
 expo-env.d.ts
+coverage/
+
+# Environment Variables
+.env
+.env.*
+!.env.example
+
+# Supabase Internal Files
+/supabase/.temp/
+/supabase/.branches/
+/supabase/sql/
+/supabase/migrations/
+
+# Database SQL, Seeds, Backups & Dumps
+*.sql
+*.sql.gz
+*.dump
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 
 # Native & Signing Credentials
 .kotlin/
@@ -19,6 +44,7 @@ expo-env.d.ts
 *.key
 *.pem
 *.mobileprovision
+credentials.json
 
 # Firebase & Service Account Credentials
 google-services.json
@@ -30,33 +56,26 @@ GoogleService-Info.plist
 # Metro
 .metro-health-check*
 
-# debug & backups
+# Debug, Logs & Backups
 npm-debug.*
 yarn-debug.*
 yarn-error.*
+*.log
 *.bak
+*.backup
 scratch/
 
-# macOS
+# Operating System
 .DS_Store
+Thumbs.db
+desktop.ini
 
-# local env files (hanya .env.example yang di-commit)
-.env
-.env.*
-!.env.example
-
-# database SQL, schema, RLS, seed, & dumps (dipertahankan lokal, tidak dipublikasikan ke repo publik)
-supabase/sql/
-supabase/.temp/
-seed_carefam.sql
-*.dump
-*.sql.gz
-
-# typescript
+# TypeScript
 *.tsbuildinfo
 
-example
+# Generated Native Folders
+/ios/
+/android/
 
-# generated native folders
-/ios
-/android
+# Local Examples
+example
