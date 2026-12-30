@@ -253,7 +253,11 @@ export default function AdminEducationScreen() {
         });
 
         let pushNote = '';
-        if (editingArticle.status !== 'published' && updated.status === 'published') {
+        if (
+          editingArticle.status !== 'published' &&
+          updated.status === 'published' &&
+          !editingArticle.push_notified_at
+        ) {
           const pushRes = await sendEducationArticlePushNotification(updated);
           pushNote = `\n\n${pushRes.message}`;
         }
@@ -283,12 +287,17 @@ export default function AdminEducationScreen() {
           pushNote = `\n\n${pushRes.message}`;
         }
 
+        const successTitle =
+          created.status === 'published'
+            ? `Artikel edukasi baru berhasil diterbitkan!${pushNote}`
+            : 'Artikel edukasi berhasil disimpan sebagai draf.';
+
         if (Platform.OS === 'web') {
           if (typeof window !== 'undefined') {
-            window.alert(`Artikel edukasi baru berhasil diterbitkan!${pushNote}`);
+            window.alert(successTitle);
           }
         } else {
-          Alert.alert('Sukses', `Artikel edukasi baru berhasil diterbitkan!${pushNote}`);
+          Alert.alert('Sukses', successTitle);
         }
       }
 

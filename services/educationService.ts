@@ -92,8 +92,81 @@ export const INITIAL_ARTICLES: HealthEducationArticle[] = [
   },
 ];
 
-// In-memory store untuk menjaga konsistensi state lokal saat fallback aktif
+// In-memory store untuk menjaga konsistensi state lokal saat fallback tabel belum dibuat (PGRST205)
 let localArticlesStore: HealthEducationArticle[] = [...INITIAL_ARTICLES];
+
+const educationListeners = new Set<() => void>();
+
+export function subscribeEducationArticles(listener: () => void): () => void {
+  educationListeners.add(listener);
+  return () => {
+    educationListeners.delete(listener);
+  };
+}
+
+function notifyEducationSubscribers(): void {
+  educationListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Abaikan kegagalan listener individual
+    }
+  });
+}
+
+function isEducationTableMissingError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as { code?: string; message?: string };
+  const code = errObj.code ?? '';
+  const msg = (errObj.message ?? '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('health_education') && msg.includes('does not exist'))
+  );
+}
+
+/**
+ * Berlangganan pembaruan Supabase Realtime pada tabel `public.health_education`
+ * agar halaman Dashboard dan Daftar Edukasi Pengguna langsung tersinkronisasi
+ * ketika Admin menambah, mengedit, menerbitkan, atau menghapus artikel.
+ */
+export function subscribeEducationArticlesRealtime(
+  onChange: () => void
+): () => void {
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let isDisposed = false;
+
+  const scheduleNotify = () => {
+    if (isDisposed) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      if (!isDisposed) {
+        onChange();
+      }
+    }, 300);
+  };
+
+  const channelName = `carefam-health-education-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const channel = supabase
+    .channel(channelName)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'health_education' },
+      scheduleNotify
+    )
+    .subscribe();
+
+  return () => {
+    isDisposed = true;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    void supabase.removeChannel(channel);
+  };
+}
 
 /**
  * Mengambil daftar konten edukasi dari tabel public.health_education di Supabase.
@@ -133,24 +206,33 @@ export async function getEducationArticles(
       query = query.eq('status', statusFilter);
     }
 
-    // Urutan & Pagination
+    // Urutan & Pagination:
+    // - Untuk tampilan user (published), dahulukan published_at terbaru lalu created_at
+    //   agar artikel draf yang baru diterbitkan langsung tampil di urutan atas.
     const from = (page - 1) * pageSize;
     const to = from + pageSize - 1;
 
-    query = query
-      .order('created_at', { ascending: false })
-      .range(from, to);
+    if (statusFilter === 'published') {
+      query = query
+        .order('published_at', { ascending: false, nullsFirst: false })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+    } else {
+      query = query
+        .order('created_at', { ascending: false })
+        .range(from, to);
+    }
 
     const { data, count, error } = await query;
 
     if (error) {
-      if (error.code === 'PGRST205' || error.message.includes('does not exist')) {
+      if (isEducationTableMissingError(error)) {
         console.warn(
           '[educationService] Tabel "health_education" belum ditemukan di Supabase. Menggunakan local store fallback.'
         );
         return filterLocalArticles(cleanSearch, categoryFilter, statusFilter, page, pageSize);
       }
-      throw error;
+      throw new Error(error.message || 'Gagal memuat artikel edukasi dari Supabase.');
     }
 
     const totalCount = count ?? 0;
@@ -163,9 +245,13 @@ export async function getEducationArticles(
       pageSize,
       totalPages,
     };
-  } catch (err: any) {
-    console.warn('[educationService] Menggunakan fallback lokal karena error:', err?.message);
-    return filterLocalArticles(search.trim(), categoryFilter, statusFilter, page, pageSize);
+  } catch (err: unknown) {
+    if (isEducationTableMissingError(err)) {
+      return filterLocalArticles(search.trim(), categoryFilter, statusFilter, page, pageSize);
+    }
+    throw err instanceof Error
+      ? err
+      : new Error('Gagal memuat artikel edukasi. Periksa koneksi internet Anda.');
   }
 }
 
@@ -251,6 +337,7 @@ export async function createArticle(
 
     if (data) {
       localArticlesStore = [data as HealthEducationArticle, ...localArticlesStore];
+      notifyEducationSubscribers();
     }
 
     return data as HealthEducationArticle;
@@ -305,7 +392,10 @@ export async function updateArticle(
   if (params.status !== undefined) {
     updatePayload.status = params.status;
     if (params.status === 'published') {
-      updatePayload.published_at = new Date().toISOString();
+      const existingLocal = localArticlesStore.find((a) => a.id === id);
+      if (!existingLocal?.published_at) {
+        updatePayload.published_at = new Date().toISOString();
+      }
     }
   }
 
@@ -318,12 +408,13 @@ export async function updateArticle(
       .single();
 
     if (error) {
-      if (error.code === 'PGRST205' || error.message.includes('does not exist')) {
+      if (isEducationTableMissingError(error)) {
         localArticlesStore = localArticlesStore.map((a) =>
           a.id === id ? { ...a, ...updatePayload } : a
         );
         const updated = localArticlesStore.find((a) => a.id === id);
         if (!updated) throw new Error('Artikel tidak ditemukan.');
+        notifyEducationSubscribers();
         return updated;
       }
       throw error;
@@ -332,6 +423,7 @@ export async function updateArticle(
     localArticlesStore = localArticlesStore.map((a) =>
       a.id === id ? (data as HealthEducationArticle) : a
     );
+    notifyEducationSubscribers();
 
     return data as HealthEducationArticle;
   } catch (err: any) {
@@ -367,6 +459,7 @@ export async function deleteArticle(id: string): Promise<void> {
     }
 
     localArticlesStore = localArticlesStore.filter((a) => a.id !== id);
+    notifyEducationSubscribers();
   } catch (err: any) {
     if (err?.code === 'PGRST205' || err?.message?.includes('does not exist')) {
       localArticlesStore = localArticlesStore.filter((a) => a.id !== id);
@@ -688,8 +781,25 @@ export async function sendEducationArticlePushNotification(
     };
   }
 
+  if (article.id.startsWith('local-')) {
+    return {
+      attempted: false,
+      sentCount: 0,
+      message:
+        'Artikel tersimpan secara lokal (tabel health_education belum tersedia di Supabase), sehingga push tidak dikirim.',
+    };
+  }
+
+  if (article.push_notified_at) {
+    return {
+      attempted: false,
+      sentCount: 0,
+      message: 'Notifikasi untuk artikel ini sudah pernah dikirim sebelumnya.',
+    };
+  }
+
   try {
-    const { settings } = await getSystemSettings();
+    const { settings } = await getSystemSettings({ forceRefresh: true });
     if (!settings.systemNotificationsEnabled || !settings.educationPushEnabled) {
       return {
         attempted: false,
@@ -707,11 +817,30 @@ export async function sendEducationArticlePushNotification(
     });
 
     if (error) {
+      let detail = error.message || '';
+      const maybeContext = (error as { context?: { json?: () => Promise<{ error?: string }> } }).context;
+      if (maybeContext && typeof maybeContext.json === 'function') {
+        try {
+          const parsedErr = await maybeContext.json();
+          if (parsedErr?.error) {
+            detail = parsedErr.error;
+          }
+        } catch {
+          // Gunakan error.message standar bila body bukan JSON
+        }
+      }
+
+      const isNotDeployed =
+        detail.toLowerCase().includes('not found') ||
+        detail.toLowerCase().includes('404') ||
+        detail.toLowerCase().includes('failed to send a request');
+
       return {
         attempted: true,
         sentCount: 0,
-        message:
-          'Artikel tersimpan, namun siaran push memerlukan deployment Edge Function send-education-push.',
+        message: isNotDeployed
+          ? 'Artikel tersimpan, namun Edge Function send-education-push belum di-deploy di Supabase.'
+          : `Artikel tersimpan, namun siaran push gagal: ${detail || 'kesalahan server'}.`,
       };
     }
 
@@ -723,12 +852,12 @@ export async function sendEducationArticlePushNotification(
         payload?.message ||
         'Permintaan notifikasi artikel baru telah diproses.',
     };
-  } catch {
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : 'jaringan tidak tersedia';
     return {
       attempted: true,
       sentCount: 0,
-      message:
-        'Artikel tersimpan, namun layanan push edukasi belum dapat dijangkau.',
+      message: `Artikel tersimpan, namun layanan push edukasi belum dapat dijangkau (${detail}).`,
     };
   }
 }

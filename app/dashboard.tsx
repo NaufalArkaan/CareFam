@@ -11,7 +11,11 @@ import {
 import { UserDashboardHeader } from '../components/dashboard/UserDashboardHeader';
 import { getFloatingNavBottomPadding } from '../components/navigation/FloatingBottomNav';
 import { useAuth } from '../context/AuthContext';
-import { getRecentPublishedArticles } from '../services/educationService';
+import {
+  getRecentPublishedArticles,
+  subscribeEducationArticles,
+  subscribeEducationArticlesRealtime,
+} from '../services/educationService';
 import {
   getUserDashboardData,
   UserDashboardData,
@@ -89,11 +93,13 @@ export default function UserDashboardScreen() {
     }
   }, [user?.id]);
 
-  const loadArticles = useCallback(async () => {
-    setIsArticlesLoading(true);
+  const loadArticles = useCallback(async (silent = false) => {
+    if (!silent) {
+      setIsArticlesLoading(true);
+    }
     setArticlesError(null);
     try {
-      const articles = await getRecentPublishedArticles(5);
+      const articles = await getRecentPublishedArticles(10);
       setRecentArticles(articles);
     } catch (err: unknown) {
       setArticlesError(
@@ -102,7 +108,9 @@ export default function UserDashboardScreen() {
           : 'Tidak dapat memuat artikel kesehatan saat ini.'
       );
     } finally {
-      setIsArticlesLoading(false);
+      if (!silent) {
+        setIsArticlesLoading(false);
+      }
     }
   }, []);
 
@@ -141,15 +149,16 @@ export default function UserDashboardScreen() {
     void loadData();
   }, [loadData]);
 
-  // Sinkronisasi otomatis saat kembali ke Beranda (mis. setelah ubah nama di Profil)
+  // Sinkronisasi otomatis saat kembali ke Beranda (profil, pengingat, & artikel terbaru)
   useFocusEffect(
     useCallback(() => {
       void loadProfileHeaderData();
       void loadTodayReminders();
-    }, [loadProfileHeaderData, loadTodayReminders])
+      void loadArticles(true);
+    }, [loadProfileHeaderData, loadTodayReminders, loadArticles])
   );
 
-  // Sinkronisasi instan saat Profil atau Pengingat berubah
+  // Sinkronisasi instan saat Profil, Pengingat, atau Artikel Edukasi berubah
   useEffect(() => {
     const unsubReminders = subscribeHealthReminders(() => {
       void loadTodayReminders();
@@ -159,6 +168,12 @@ export default function UserDashboardScreen() {
           void loadTodayReminders();
         })
       : () => {};
+    const unsubEducation = subscribeEducationArticles(() => {
+      void loadArticles(true);
+    });
+    const unsubEducationRealtime = subscribeEducationArticlesRealtime(() => {
+      void loadArticles(true);
+    });
     const unsubProfile = subscribeUserProfile(() => {
       void loadProfileHeaderData();
     });
@@ -168,10 +183,12 @@ export default function UserDashboardScreen() {
     return () => {
       unsubReminders();
       unsubRealtime();
+      unsubEducation();
+      unsubEducationRealtime();
       unsubProfile();
       unsubSettings();
     };
-  }, [loadTodayReminders, loadProfileHeaderData, user?.id]);
+  }, [loadTodayReminders, loadProfileHeaderData, loadArticles, user?.id]);
 
   const displayName =
     dashboardData.fullName || dashboardData.callsign || 'Pengguna';

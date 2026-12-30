@@ -128,6 +128,7 @@ export interface HealthEducationArticle {
   author_name: string | null;
   status: ArticleStatus;
   published_at: string | null;
+  push_notified_at?: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -1,12 +1,15 @@
 // Supabase Edge Function: send-education-push
-// Mengirimkan notifikasi push ke pengguna yang mengaktifkan `education_updates_enabled`
+// Mengirimkan notifikasi remote push kepada pengguna CareFam (non-admin) yang memiliki
+// token perangkat aktif dan tidak menonaktifkan preferensi edukasi (`education_updates_enabled`)
 // ketika Administrator menerbitkan artikel kesehatan baru.
 //
-// Keamanan & Privasi:
+// Keamanan, Privasi, & Anti-Duplikasi:
 // - Hanya Administrator (profiles.role = 'admin') yang berhak memicu siaran.
 // - SUPABASE_SERVICE_ROLE_KEY hanya dibaca dari environment server Deno.
 // - Mematuhi pengaturan global pada public.system_settings.
-// - Menangani token kedaluwarsa (DeviceNotRegistered) agar tidak mengirim berulang.
+// - Mencegah pengiriman duplikat pada artikel yang sama melalui kolom `push_notified_at`.
+// - Menggunakan channel khusus `carefam-education` (terpisah dari channel SOS `carefam-push-alerts`).
+// - Menangani token kedaluwarsa (`DeviceNotRegistered`) di `user_push_tokens` dan kolom legacy.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -23,6 +26,7 @@ interface ExpoPushTicket {
 }
 
 const EXPO_PUSH_ENDPOINT = 'https://exp.host/--/api/v2/push/send';
+const HEALTH_EDUCATION_CHANNEL_ID = 'carefam-education';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -121,12 +125,33 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 4. Validasi artikel berstatus published
-    const { data: articleRow } = await adminClient
+    // 4. Validasi artikel berstatus published & cek anti-duplikasi push_notified_at
+    let articleRow: {
+      id: string;
+      title: string;
+      category: string;
+      status: string;
+      push_notified_at?: string | null;
+    } | null = null;
+    let hasPushNotifiedColumn = true;
+
+    const primaryArticleRes = await adminClient
       .from('health_education')
-      .select('id, title, category, status')
+      .select('id, title, category, status, push_notified_at')
       .eq('id', articleId)
       .maybeSingle();
+
+    if (primaryArticleRes.error) {
+      hasPushNotifiedColumn = false;
+      const fallbackArticleRes = await adminClient
+        .from('health_education')
+        .select('id, title, category, status')
+        .eq('id', articleId)
+        .maybeSingle();
+      articleRow = fallbackArticleRes.data as typeof articleRow;
+    } else {
+      articleRow = primaryArticleRes.data as typeof articleRow;
+    }
 
     if (!articleRow || articleRow.status !== 'published') {
       return jsonResponse({
@@ -135,42 +160,94 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 5. Ambil user yang mengaktifkan preferensi edukasi
-    const { data: prefRows } = await adminClient
-      .from('user_notification_preferences')
-      .select('user_id, expo_push_token')
-      .eq('education_updates_enabled', true);
-
-    const eligiblePrefs = prefRows ?? [];
-    if (eligiblePrefs.length === 0) {
+    if (hasPushNotifiedColumn && articleRow.push_notified_at) {
       return jsonResponse({
         sentCount: 0,
-        message: 'Belum ada pengguna yang mengaktifkan notifikasi edukasi.',
+        deduplicated: true,
+        message: 'Notifikasi untuk artikel ini sudah pernah dikirim sebelumnya.',
       });
     }
 
-    const eligibleUserIds = eligiblePrefs.map(
-      (p: { user_id: string }) => p.user_id
-    );
+    // 5. Kumpulkan SELURUH token perangkat aktif dari `user_push_tokens` dan kolom legacy
+    //    `user_notification_preferences.expo_push_token`, sehingga pengguna yang belum pernah
+    //    membuka Pengaturan Notifikasi tetap termasuk (default `education_updates_enabled = true`).
+    const [{ data: multiTokens }, { data: allPrefs }, { data: adminProfiles }] =
+      await Promise.all([
+        adminClient
+          .from('user_push_tokens')
+          .select('user_id, expo_push_token')
+          .eq('is_active', true),
+        adminClient
+          .from('user_notification_preferences')
+          .select('user_id, education_updates_enabled, expo_push_token'),
+        adminClient
+          .from('profiles')
+          .select('id')
+          .eq('role', 'admin'),
+      ]);
 
-    // 6. Kumpulkan token aktif dari user_push_tokens (multi-device) + fallback kolom legacy
-    const { data: multiTokens } = await adminClient
-      .from('user_push_tokens')
-      .select('expo_push_token')
-      .in('user_id', eligibleUserIds)
-      .eq('is_active', true);
-
-    const tokenSet = new Set<string>();
-    for (const row of multiTokens ?? []) {
-      const token = (row as { expo_push_token?: string | null }).expo_push_token;
-      if (typeof token === 'string' && token.startsWith('ExponentPushToken[')) {
-        tokenSet.add(token);
+    const excludedUserIds = new Set<string>([user.id]);
+    for (const row of adminProfiles ?? []) {
+      const adminId = (row as { id?: unknown }).id;
+      if (typeof adminId === 'string' && adminId.trim()) {
+        excludedUserIds.add(adminId);
       }
     }
-    for (const pref of eligiblePrefs) {
-      const token = (pref as { expo_push_token?: string | null }).expo_push_token;
-      if (typeof token === 'string' && token.startsWith('ExponentPushToken[')) {
-        tokenSet.add(token);
+
+    const optedOutUserIds = new Set<string>();
+    for (const pref of allPrefs ?? []) {
+      const typed = pref as {
+        user_id?: string;
+        education_updates_enabled?: boolean | null;
+      };
+      if (typed.user_id && typed.education_updates_enabled === false) {
+        optedOutUserIds.add(typed.user_id);
+      }
+    }
+
+    const tokenSet = new Set<string>();
+    const eligibleRecipientUserIds = new Set<string>();
+
+    for (const row of multiTokens ?? []) {
+      const typed = row as {
+        user_id?: string | null;
+        expo_push_token?: string | null;
+      };
+      if (
+        !typed.user_id ||
+        excludedUserIds.has(typed.user_id) ||
+        optedOutUserIds.has(typed.user_id)
+      ) {
+        continue;
+      }
+      if (
+        typeof typed.expo_push_token === 'string' &&
+        typed.expo_push_token.startsWith('ExponentPushToken[')
+      ) {
+        tokenSet.add(typed.expo_push_token);
+        eligibleRecipientUserIds.add(typed.user_id);
+      }
+    }
+
+    for (const pref of allPrefs ?? []) {
+      const typed = pref as {
+        user_id?: string | null;
+        expo_push_token?: string | null;
+        education_updates_enabled?: boolean | null;
+      };
+      if (
+        !typed.user_id ||
+        excludedUserIds.has(typed.user_id) ||
+        typed.education_updates_enabled === false
+      ) {
+        continue;
+      }
+      if (
+        typeof typed.expo_push_token === 'string' &&
+        typed.expo_push_token.startsWith('ExponentPushToken[')
+      ) {
+        tokenSet.add(typed.expo_push_token);
+        eligibleRecipientUserIds.add(typed.user_id);
       }
     }
 
@@ -178,24 +255,32 @@ Deno.serve(async (req: Request) => {
     if (tokens.length === 0) {
       return jsonResponse({
         sentCount: 0,
-        message: 'Tidak ada ExpoPushToken aktif pada pengguna yang berlangganan.',
+        recipientUserCount: 0,
+        message:
+          'Belum ada perangkat pengguna aktif yang terdaftar untuk menerima notifikasi edukasi.',
       });
     }
 
-    const cleanTitle = String(articleRow.title || body.title || 'Artikel Kesehatan Baru').slice(0, 90);
-    const cleanCategory = String(articleRow.category || body.category || 'Edukasi').slice(0, 40);
+    const cleanTitle = String(
+      articleRow.title || body.title || 'Artikel Kesehatan Baru'
+    ).slice(0, 90);
+    const cleanCategory = String(
+      articleRow.category || body.category || 'Edukasi'
+    ).slice(0, 40);
 
     let sentCount = 0;
+    let failedCount = 0;
     const expiredTokens: string[] = [];
 
-    // 7. Kirim per batch 100 token ke Expo Push API
+    // 6. Kirim per batch 100 token ke Expo Push API menggunakan channel khusus Edukasi
     for (let i = 0; i < tokens.length; i += 100) {
       const batch = tokens.slice(i, i + 100);
       const messages = batch.map((token) => ({
         to: token,
         sound: 'default',
-        priority: 'default',
-        channelId: 'carefam-push-alerts',
+        priority: 'high',
+        interruptionLevel: 'active',
+        channelId: HEALTH_EDUCATION_CHANNEL_ID,
         title: `Edukasi Baru • ${cleanCategory}`,
         body: cleanTitle,
         data: {
@@ -216,6 +301,7 @@ Deno.serve(async (req: Request) => {
       });
 
       if (!pushRes.ok) {
+        failedCount += batch.length;
         continue;
       }
 
@@ -223,31 +309,59 @@ Deno.serve(async (req: Request) => {
       const tickets = Array.isArray(pushJson.data) ? pushJson.data : [];
 
       tickets.forEach((ticket, idx) => {
-        if (ticket.status === 'ok') {
+        if (ticket?.status === 'ok') {
           sentCount += 1;
-        } else if (ticket.details?.error === 'DeviceNotRegistered') {
-          const deadToken = batch[idx];
-          if (deadToken) expiredTokens.push(deadToken);
+        } else {
+          failedCount += 1;
+          if (ticket?.details?.error === 'DeviceNotRegistered') {
+            const deadToken = batch[idx];
+            if (deadToken) expiredTokens.push(deadToken);
+          }
         }
       });
     }
 
-    // 8. Nonaktifkan token kedaluwarsa secara otomatis
-    if (expiredTokens.length > 0) {
+    const nowIso = new Date().toISOString();
+
+    // 7. Tandai artikel sudah disiarkan agar tidak terduplikasi saat diedit kembali
+    if (hasPushNotifiedColumn && sentCount > 0) {
       await adminClient
-        .from('user_push_tokens')
-        .update({
-          is_active: false,
-          last_error: 'DeviceNotRegistered',
-          updated_at: new Date().toISOString(),
-        })
-        .in('expo_push_token', expiredTokens);
+        .from('health_education')
+        .update({ push_notified_at: nowIso })
+        .eq('id', articleId)
+        .is('push_notified_at', null);
+    }
+
+    // 8. Nonaktifkan token kedaluwarsa secara otomatis pada kedua tabel
+    if (expiredTokens.length > 0) {
+      await Promise.all([
+        adminClient
+          .from('user_push_tokens')
+          .update({
+            is_active: false,
+            last_error: 'DeviceNotRegistered',
+            updated_at: nowIso,
+          })
+          .in('expo_push_token', expiredTokens),
+        adminClient
+          .from('user_notification_preferences')
+          .update({
+            expo_push_token: null,
+            updated_at: nowIso,
+          })
+          .in('expo_push_token', expiredTokens),
+      ]);
     }
 
     return jsonResponse({
       sentCount,
+      failedCount,
+      recipientUserCount: eligibleRecipientUserIds.size,
       expiredCleaned: expiredTokens.length,
-      message: `Notifikasi artikel dikirim ke ${sentCount} perangkat terdaftar.`,
+      message:
+        sentCount > 0
+          ? `Notifikasi artikel dikirim ke ${sentCount} perangkat pengguna.`
+          : 'Permintaan notifikasi diproses, namun belum ada perangkat yang berhasil menerima ticket.',
     });
   } catch (err: unknown) {
     return jsonResponse(

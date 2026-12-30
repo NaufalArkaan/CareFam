@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -14,7 +14,11 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { getUserPublishedArticles } from '../../services/educationService';
+import {
+  getUserPublishedArticles,
+  subscribeEducationArticles,
+  subscribeEducationArticlesRealtime,
+} from '../../services/educationService';
 import {
   educationColors,
   userEducationStyles as styles,
@@ -116,7 +120,7 @@ export default function UserEducationListScreen() {
   const [appliedSearch, setAppliedSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [page, setPage] = useState(1);
-  const pageSize = 8;
+  const pageSize = 20;
 
   const [articles, setArticles] = useState<HealthEducationArticle[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -125,6 +129,8 @@ export default function UserEducationListScreen() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const currentPageRef = useRef<number>(1);
+  const hasLoadedOnceRef = useRef<boolean>(false);
 
   const loadArticles = useCallback(
     async (targetPage: number = 1, isRefresh: boolean = false) => {
@@ -147,6 +153,8 @@ export default function UserEducationListScreen() {
         setTotalCount(result.totalCount);
         setTotalPages(result.totalPages);
         setPage(result.page);
+        currentPageRef.current = result.page;
+        hasLoadedOnceRef.current = true;
       } catch (err: unknown) {
         setErrorMessage(
           err instanceof Error
@@ -163,6 +171,26 @@ export default function UserEducationListScreen() {
 
   useEffect(() => {
     void loadArticles(1);
+  }, [loadArticles]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!hasLoadedOnceRef.current) return;
+      void loadArticles(currentPageRef.current, true);
+    }, [loadArticles])
+  );
+
+  useEffect(() => {
+    const unsubLocal = subscribeEducationArticles(() => {
+      void loadArticles(1, true);
+    });
+    const unsubRealtime = subscribeEducationArticlesRealtime(() => {
+      void loadArticles(1, true);
+    });
+    return () => {
+      unsubLocal();
+      unsubRealtime();
+    };
   }, [loadArticles]);
 
   const handleBack = () => {
