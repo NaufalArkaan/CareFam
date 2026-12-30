@@ -12,9 +12,28 @@ export const loginStyles = StyleSheet.create({
     flex: 1,
   },
 
+  keyboardView: {
+    flex: 1,
+  },
+
   scrollContent: {
     flexGrow: 1,
     paddingBottom: spacing.xl,
+  },
+
+  scrollContentWide: {
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: spacing.lg,
+  },
+
+  contentWrapper: {
+    width: "100%",
+  },
+
+  contentWrapperWide: {
+    maxWidth: 460,
+    alignSelf: "center",
   },
 
   // HERO SECTION: Dokter + Heart di KIRI | CareFam + Teks di KANAN
@@ -351,8 +370,13 @@ export const loginStyles = StyleSheet.create({
 
   // Tombol Masuk
   buttonContainer: {
-    marginTop: 2,
-    marginBottom: 14,
+    marginTop: 6,
+    marginBottom: 4,
+  },
+
+  loadingRow: {
+    marginTop: 12,
+    alignItems: "center",
   },
 
   primaryButton: {

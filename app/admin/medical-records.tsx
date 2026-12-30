@@ -96,12 +96,7 @@ const getRecordTypeBadge = (type: RecordType) => {
 export default function AdminMedicalRecordsScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { user } = useAuth();
-
-  // Otorisasi: Verifikasi hak akses Administrator
-  const isAdmin =
-    user?.user_metadata?.role === 'admin' ||
-    user?.email?.includes('admin');
+  const { isAdmin } = useAuth();
 
   // State Pencarian & Filter
   const [searchQuery, setSearchQuery] = useState('');

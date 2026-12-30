@@ -284,10 +284,7 @@ export async function updateSystemSettings(
     .eq('id', user.id)
     .maybeSingle();
 
-  const isAdmin =
-    profile?.role === 'admin' ||
-    user.email === 'admin@carefam.test' ||
-    user.user_metadata?.role === 'admin';
+  const isAdmin = profile?.role === 'admin';
 
   if (!isAdmin) {
     throw new Error('Akses ditolak: hanya Administrator yang dapat mengubah System Settings.');

@@ -233,7 +233,7 @@ export async function getUserDashboardData(): Promise<UserDashboardData> {
 
     if (!user) {
       return {
-        email: 'user@carefam.test',
+        email: '',
         callsign: 'Pengguna',
         fullName: 'Pengguna CareFam',
         memberCount: 0,
@@ -273,7 +273,7 @@ export async function getUserDashboardData(): Promise<UserDashboardData> {
         : null);
 
     return {
-      email: user.email || 'user@carefam.test',
+      email: user.email || '',
       callsign,
       fullName,
       phoneNumber,
@@ -284,7 +284,7 @@ export async function getUserDashboardData(): Promise<UserDashboardData> {
   } catch (error) {
     console.warn('[familyService] Gagal mengambil data user dashboard:', error);
     return {
-      email: 'user@carefam.test',
+      email: '',
       callsign: 'Pengguna',
       fullName: 'Pengguna CareFam',
       memberCount: 0,

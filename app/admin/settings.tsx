@@ -50,11 +50,7 @@ function formatAuditTime(isoStr: string): string {
 export default function AdminSystemSettingsScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { user } = useAuth();
-
-  const isAdmin =
-    user?.email === 'admin@carefam.test' ||
-    user?.user_metadata?.role === 'admin';
+  const { isAdmin } = useAuth();
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);

@@ -88,7 +88,7 @@ export default function AdminDashboardScreen() {
     user?.user_metadata?.callsign ||
     user?.user_metadata?.name ||
     "Administrator";
-  const adminEmail = user?.email || "admin@carefam.test";
+  const adminEmail = user?.email || "";
   const avatarUrl =
     (user?.user_metadata?.avatar_url as string | undefined) ||
     (user?.user_metadata?.picture as string | undefined);

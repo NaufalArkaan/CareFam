@@ -57,7 +57,7 @@ export const PROFILE_INFO: InfoItem[] = [
   {
     id: 1,
     label: 'Email',
-    value: 'user@carefam.test',
+    value: '-',
     icon: 'mail-outline',
   },
   {

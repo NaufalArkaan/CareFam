@@ -1,3 +1,4 @@
+import * as Linking from "expo-linking";
 import * as Notifications from "expo-notifications";
 import {
   Stack,
@@ -13,7 +14,9 @@ import { AppState, Platform, StyleSheet, View } from "react-native";
 import { SplashScreenView } from "../components/common/SplashScreenView";
 import { FloatingBottomNav } from "../components/navigation/FloatingBottomNav";
 import { AuthProvider, useAuth } from "../context/AuthContext";
+import { setPendingRecoveryUrl } from "../services/authService";
 import { subscribeFamilyMembershipChanged } from "../services/familyService";
+import { isIncomingRecoveryDeepLink } from "../utils/passwordRecovery";
 import {
   clearUserScopedLocalNotificationsAsync,
   configureForegroundNotificationHandler,
@@ -59,7 +62,14 @@ interface PendingNotificationTap {
  * dan TIDAK PERNAH muncul lagi saat logout atau berpindah rute.
  */
 function RootNavigation() {
-  const { session, user, isLoading } = useAuth();
+  const {
+    session,
+    user,
+    isAdmin,
+    isPasswordRecovery,
+    isLoading,
+    setPasswordRecoveryMode,
+  } = useAuth();
   const segments = useSegments();
   const pathname = usePathname();
   const rootNavigationState = useRootNavigationState();
@@ -76,9 +86,41 @@ function RootNavigation() {
     useState<PendingNotificationTap | null>(null);
   const previousUserIdRef = useRef<string | null>(null);
 
+  // Tangkap deep link pemulihan kata sandi (cold start & warm start) tanpa membocorkan token ke log
+  useEffect(() => {
+    const handleIncomingUrl = (url: string | null) => {
+      if (!url || !isIncomingRecoveryDeepLink(url)) {
+        return;
+      }
+      setPendingRecoveryUrl(url);
+      setPasswordRecoveryMode(true);
+      if (isRouterReady && pathname !== "/reset-password") {
+        router.replace("/reset-password");
+      }
+    };
+
+    if (Platform.OS !== "web") {
+      Linking.getInitialURL()
+        .then((initialUrl) => {
+          handleIncomingUrl(initialUrl);
+        })
+        .catch(() => {});
+
+      const urlSub = Linking.addEventListener("url", (event) => {
+        handleIncomingUrl(event.url);
+      });
+
+      return () => {
+        urlSub.remove();
+      };
+    }
+
+    return undefined;
+  }, [isRouterReady, pathname, router, setPasswordRecoveryMode]);
+
   // Isolasi & pembersihan notifikasi lokal milik akun sebelumnya saat logout / berganti akun
   useEffect(() => {
-    if (isLoading) return;
+    if (isLoading || isPasswordRecovery) return;
     const currentUserId = session && user ? user.id : null;
     const prevUserId = previousUserIdRef.current;
 
@@ -106,12 +148,12 @@ function RootNavigation() {
     }
 
     previousUserIdRef.current = currentUserId;
-  }, [isLoading, session, user]);
+  }, [isLoading, isPasswordRecovery, session, user]);
 
   // Sinkronisasi ulang pengingat lokal & pembersihan orphan saat aplikasi aktif kembali dari background
   // atau saat keanggotaan grup keluarga berubah (tanpa mengganggu mekanisme Emergency SOS)
   useEffect(() => {
-    if (isLoading || !session || !user) return;
+    if (isLoading || isPasswordRecovery || !session || !user) return;
     const activeUserId = user.id;
     const displayName =
       (user.user_metadata?.full_name as string | undefined) ||
@@ -140,13 +182,14 @@ function RootNavigation() {
       appStateSub.remove();
       unsubFamily();
     };
-  }, [isLoading, session, user]);
+  }, [isLoading, isPasswordRecovery, session, user]);
 
   // Sinkronkan ulang token push secara otomatis ketika FCM/APNs melakukan rotasi token saat sesi aktif
   // (hanya pada Development Build / Production Build di perangkat fisik; dilewati pada Expo Go & Web)
   useEffect(() => {
     if (
       isLoading ||
+      isPasswordRecovery ||
       !session ||
       !user ||
       !isRemotePushSupportedInCurrentRuntime()
@@ -154,7 +197,7 @@ function RootNavigation() {
       return;
     }
     return subscribeToPushTokenRefresh();
-  }, [isLoading, session, user]);
+  }, [isLoading, isPasswordRecovery, session, user]);
 
   // Sembunyikan native splash screen begitu JS engine siap & siapkan Android notification channels CareFam
   useEffect(() => {
@@ -236,16 +279,16 @@ function RootNavigation() {
 
   // CHECKPOINT 3: Eksekusi perutean notifikasi secara aman setelah router & Auth Guard siap
   useEffect(() => {
-    if (!pendingNotification || isLoading || !isRouterReady) {
+    if (!pendingNotification || isLoading || isPasswordRecovery || !isRouterReady) {
       return;
     }
 
     const currentSegments: readonly string[] = segments;
     const firstSegment = currentSegments[0];
-    const secondSegment = currentSegments[1];
-    const isUserLogin = firstSegment === "login";
-    const isAdminLogin = firstSegment === "admin" && secondSegment === "login";
-    const inPublicAuthGroup = isUserLogin || isAdminLogin;
+    const inPublicAuthGroup =
+      firstSegment === "login" ||
+      firstSegment === "forgot-password" ||
+      firstSegment === "reset-password";
     const isAtRootIndex = firstSegment === undefined || firstSegment === "index";
 
     const isAuthenticated = Boolean(session && user);
@@ -258,10 +301,6 @@ function RootNavigation() {
     if (inPublicAuthGroup || isAtRootIndex) {
       return;
     }
-
-    const isAdmin =
-      user?.email === "admin@carefam.test" ||
-      user?.user_metadata?.role === "admin";
 
     const tapToRoute = pendingNotification;
     setPendingNotification(null);
@@ -277,40 +316,51 @@ function RootNavigation() {
   }, [
     pendingNotification,
     isLoading,
+    isPasswordRecovery,
     isRouterReady,
     session,
     user,
+    isAdmin,
     segments,
     pathname,
     router,
   ]);
 
   useEffect(() => {
-    // 1. Tahan seluruh proses redirect selama pemulihan sesi awal (rehydration)
+    // 1. Tahan seluruh proses redirect selama pemulihan sesi awal (rehydration) dan pemuatan peran profil
     if (isLoading) return;
 
     const currentSegments: readonly string[] = segments;
     const firstSegment = currentSegments[0];
-    const secondSegment = currentSegments[1];
 
-    // Identifikasi segment autentikasi publik (login user & login admin)
-    const isUserLogin = firstSegment === "login";
-    const isAdminLogin = firstSegment === "admin" && secondSegment === "login";
-    const inPublicAuthGroup = isUserLogin || isAdminLogin;
+    // Identifikasi rute autentikasi publik
+    const inPublicAuthGroup =
+      firstSegment === "login" ||
+      firstSegment === "forgot-password" ||
+      firstSegment === "reset-password";
 
     // Evaluasi status autentikasi user
     const isAuthenticated = Boolean(session && user);
 
-    // Tentukan route tujuan utama berdasarkan peran pengguna
-    const isAdmin =
-      user?.email === "admin@carefam.test" ||
-      user?.user_metadata?.role === "admin";
+    // Tentukan route tujuan utama berdasarkan peran otoritatif dari public.profiles
     const homeRoute = isAdmin ? "/admin/dashboard" : "/dashboard";
+
+    // 1b. KONDISI KHUSUS: Mode pemulihan kata sandi (PASSWORD_RECOVERY)
+    // Jangan pernah mengalihkan pengguna ke Dashboard sebelum kata sandi baru disimpan.
+    if (isPasswordRecovery) {
+      if (firstSegment !== "reset-password") {
+        router.replace("/reset-password");
+      }
+      return;
+    }
+
+    // Biarkan layar reset-password menyelesaikan verifikasi tautan secara mandiri
+    if (firstSegment === "reset-password") {
+      return;
+    }
 
     // 2. KONDISI: Belum login (Guest / Sesi kedaluwarsa / Setelah Logout)
     if (!isAuthenticated) {
-      // Jika pengguna berada di root ('/' atau 'index') atau rute privat manapun,
-      // arahkan secara konsisten ke Halaman Login User ('/login')
       if (!inPublicAuthGroup) {
         router.replace("/login");
       }
@@ -318,9 +368,10 @@ function RootNavigation() {
     }
 
     // 3. KONDISI: Sudah login (Authenticated)
-    // Jika masih berada di rute login publik (login atau admin/login) atau di root ('/' atau 'index'):
+    // Jika masih berada di rute login/forgot publik atau di root ('/' atau 'index'):
     if (
-      inPublicAuthGroup ||
+      firstSegment === "login" ||
+      firstSegment === "forgot-password" ||
       firstSegment === undefined ||
       firstSegment === "index"
     ) {
@@ -329,18 +380,15 @@ function RootNavigation() {
     }
 
     // 4. KONDISI: Proteksi Peran
-    // Jika pengguna biasa mencoba mengakses area rute '/admin/*'
+    // Jika pengguna biasa mencoba mengakses area rute '/admin/*' (termasuk via URL langsung)
     if (!isAdmin && firstSegment === "admin") {
       router.replace("/dashboard");
       return;
     }
-  }, [session, user, isLoading, segments, router]);
+  }, [session, user, isAdmin, isPasswordRecovery, isLoading, segments, router]);
 
   const isAuthenticatedUser = Boolean(
-    session &&
-      user &&
-      user.email !== "admin@carefam.test" &&
-      user.user_metadata?.role !== "admin"
+    session && user && !isAdmin && !isPasswordRecovery
   );
 
   return (
@@ -358,6 +406,14 @@ function RootNavigation() {
         {/* Rute Utama & Autentikasi */}
         <Stack.Screen name="index" options={{ title: "CareFam" }} />
         <Stack.Screen name="login" options={{ title: "Masuk" }} />
+        <Stack.Screen
+          name="forgot-password"
+          options={{ title: "Lupa Kata Sandi" }}
+        />
+        <Stack.Screen
+          name="reset-password"
+          options={{ title: "Atur Ulang Kata Sandi" }}
+        />
         <Stack.Screen name="dashboard" options={{ title: "Dashboard" }} />
         <Stack.Screen name="profile" options={{ title: "Profil" }} />
         <Stack.Screen
@@ -418,20 +474,8 @@ function RootNavigation() {
           options={{ title: "Detail Rekam Medis" }}
         />
 
-        {/* Rute Admin (Modul 1 & User Management) */}
-        <Stack.Screen name="admin/login" options={{ title: "Masuk Admin" }} />
-        <Stack.Screen
-          name="admin/dashboard"
-          options={{ title: "Panel Admin" }}
-        />
-        <Stack.Screen
-          name="admin/users"
-          options={{ title: "User Management" }}
-        />
-        <Stack.Screen
-          name="admin/settings"
-          options={{ title: "System Settings" }}
-        />
+        {/* Rute Admin (dilindungi AdminRouteLayout & Auth Guard) */}
+        <Stack.Screen name="admin" options={{ title: "Panel Admin" }} />
       </Stack>
 
       {/* Floating Bottom Navigation (hanya tampil pada 4 tab utama user) */}

@@ -1,4 +1,4 @@
-# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+# Learn more https://docs.github.com/en/get-started/ignoring-files
 
 # dependencies
 node_modules/
@@ -9,30 +9,48 @@ dist/
 web-build/
 expo-env.d.ts
 
-# Native
+# Native & Signing Credentials
 .kotlin/
 *.orig.*
 *.jks
+*.keystore
 *.p8
 *.p12
 *.key
+*.pem
 *.mobileprovision
+
+# Firebase & Service Account Credentials
+google-services.json
+GoogleService-Info.plist
+*service-account*.json
+*service_account*.json
+*firebase-adminsdk*.json
 
 # Metro
 .metro-health-check*
 
-# debug
+# debug & backups
 npm-debug.*
 yarn-debug.*
 yarn-error.*
+*.bak
+scratch/
 
 # macOS
 .DS_Store
-*.pem
 
-# local env files
+# local env files (hanya .env.example yang di-commit)
 .env
-.env*.local
+.env.*
+!.env.example
+
+# database SQL, schema, RLS, seed, & dumps (dipertahankan lokal, tidak dipublikasikan ke repo publik)
+supabase/sql/
+supabase/.temp/
+seed_carefam.sql
+*.dump
+*.sql.gz
 
 # typescript
 *.tsbuildinfo

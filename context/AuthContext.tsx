@@ -2,55 +2,99 @@ import type { Session, User } from "@supabase/supabase-js";
 import React, {
   createContext,
   ReactNode,
+  useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from "react";
 import { supabase } from "../lib/supabase";
-import { isRegistrationInProgress } from "../services/authService";
+import {
+  fetchUserRoleFromProfile,
+  isPasswordRecoveryInProgress,
+  isRegistrationInProgress,
+  setPasswordRecoveryInProgress,
+} from "../services/authService";
 import { deactivateCurrentDevicePushTokenAsync } from "../services/pushNotificationService";
+import type { UserRole } from "../types";
 
 /**
  * Kontrak tipe untuk AuthContext.
- * Mengelola status autentikasi global yang disebarkan ke seluruh aplikasi.
+ * Mengelola status autentikasi global dan peran otoritatif dari `public.profiles`.
  */
 export interface AuthContextType {
   /** Session aktif Supabase atau null jika pengguna belum login */
   session: Session | null;
   /** Objek user Supabase yang terotentikasi atau null */
   user: User | null;
-  /** Status pemulihan sesi awal (rehydration). Bernilai true saat aplikasi memeriksa storage awal */
+  /** Peran otoritatif dari tabel public.profiles ('user' | 'admin' | null) */
+  role: UserRole | null;
+  /** Bernilai true HANYA bila public.profiles.role === 'admin' */
+  isAdmin: boolean;
+  /** Bernilai true ketika aplikasi sedang berada dalam sesi pemulihan kata sandi (PASSWORD_RECOVERY) */
+  isPasswordRecovery: boolean;
+  /** Status pemulihan sesi awal (rehydration) atau pemuatan peran profil */
   isLoading: boolean;
+  /** Mengatur mode pemulihan kata sandi secara eksplisit agar Auth Guard tidak mengalihkan ke Dashboard */
+  setPasswordRecoveryMode: (active: boolean) => void;
   /** Fungsi resmi untuk mengakhiri sesi dan membersihkan state auth seketika */
   signOut: () => Promise<void>;
 }
 
-/**
- * Context autentikasi global CareFam.
- */
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export interface AuthProviderProps {
   children: ReactNode;
 }
 
-/**
- * AuthProvider membungkus aplikasi dan menyediakan status sesi Supabase global.
- * - CHECKPOINT 2: Rehidrasi sesi awal (initial session) saat startup.
- * - CHECKPOINT 3: Berlangganan perubahan status auth secara real-time via onAuthStateChange().
- * - CHECKPOINT 5: Mekanisme signOut sinkron & lokal untuk mencegah race condition.
- */
 export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<User | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [role, setRole] = useState<UserRole | null>(null);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(() =>
+    isPasswordRecoveryInProgress()
+  );
+  const [isSessionLoading, setIsSessionLoading] = useState<boolean>(true);
+  const [isRoleLoading, setIsRoleLoading] = useState<boolean>(false);
+
+  const roleRequestIdRef = useRef<number>(0);
+
+  const setPasswordRecoveryMode = useCallback((active: boolean) => {
+    setPasswordRecoveryInProgress(active);
+    setIsPasswordRecovery(active);
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
 
-    /**
-     * CHECKPOINT 2: Mengambil sesi awal tersimpan (rehydration)
-     */
+    const applySessionAndResolveRole = async (
+      currentSession: Session | null
+    ) => {
+      if (!isMounted) return;
+
+      setSession(currentSession);
+      const nextUser = currentSession?.user ?? null;
+      setUser(nextUser);
+
+      const reqId = roleRequestIdRef.current + 1;
+      roleRequestIdRef.current = reqId;
+
+      if (!nextUser) {
+        setRole(null);
+        setIsRoleLoading(false);
+        setIsSessionLoading(false);
+        return;
+      }
+
+      setIsRoleLoading(true);
+      const resolvedRole = await fetchUserRoleFromProfile(nextUser.id);
+      if (isMounted && roleRequestIdRef.current === reqId) {
+        setRole(resolvedRole);
+        setIsRoleLoading(false);
+        setIsSessionLoading(false);
+      }
+    };
+
     const rehydrateSession = async () => {
       try {
         const { data, error } = await supabase.auth.getSession();
@@ -58,40 +102,34 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         if (error) {
           console.error(
             "[AuthContext] Gagal memulihkan sesi awal:",
-            error.message,
+            error.message
           );
         }
 
-        if (isMounted) {
-          setSession(data.session);
-          setUser(data.session?.user ?? null);
-        }
+        await applySessionAndResolveRole(data.session ?? null);
       } catch (err: unknown) {
         if (err instanceof Error) {
           console.error(
             "[AuthContext] Kesalahan tak terduga saat rehidrasi sesi:",
-            err.message,
+            err.message
           );
         }
-      } finally {
         if (isMounted) {
-          setIsLoading(false);
+          setRole(null);
+          setIsRoleLoading(false);
+          setIsSessionLoading(false);
         }
       }
     };
 
-    rehydrateSession();
+    void rehydrateSession();
 
-    /**
-     * CHECKPOINT 3: Berlangganan event autentikasi Supabase secara real-time.
-     * Menangani INITIAL_SESSION, SIGNED_IN, SIGNED_OUT, dan TOKEN_REFRESHED.
-     */
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, currentSession) => {
       if (!isMounted) return;
 
-      // Cegah sesi otomatis dari proses registrasi baru agar pengguna tidak langsung diarahkan ke Dashboard
+      // Cegah sesi otomatis dari proses registrasi baru agar pengguna tidak langsung masuk ke Dashboard
       if (
         isRegistrationInProgress() &&
         (event === "SIGNED_IN" || event === "USER_UPDATED")
@@ -100,45 +138,39 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       }
 
       switch (event) {
-        case "INITIAL_SESSION":
-        case "SIGNED_IN":
-        case "TOKEN_REFRESHED":
-        case "USER_UPDATED":
-          setSession(currentSession);
-          setUser(currentSession?.user ?? null);
-          setIsLoading(false);
+        case "PASSWORD_RECOVERY":
+          setPasswordRecoveryInProgress(true);
+          setIsPasswordRecovery(true);
+          void applySessionAndResolveRole(currentSession);
           break;
 
         case "SIGNED_OUT":
+          roleRequestIdRef.current += 1;
+          setPasswordRecoveryInProgress(false);
+          setIsPasswordRecovery(false);
           setSession(null);
           setUser(null);
-          setIsLoading(false);
+          setRole(null);
+          setIsRoleLoading(false);
+          setIsSessionLoading(false);
           break;
 
         default:
-          setSession(currentSession);
-          setUser(currentSession?.user ?? null);
-          setIsLoading(false);
+          if (isPasswordRecoveryInProgress()) {
+            setIsPasswordRecovery(true);
+          }
+          void applySessionAndResolveRole(currentSession);
           break;
       }
     });
 
-    /**
-     * Cleanup subscription saat provider unmount untuk mencegah memory leak.
-     */
     return () => {
       isMounted = false;
       subscription.unsubscribe();
     };
   }, []);
 
-  /**
-   * CHECKPOINT 5: Sign Out terkoordinasi
-   * Menjamin pembersihan state lokal React seketika untuk mencegah Route Guard memantulkan
-   * navigasi kembali ke dashboard, lalu membersihkan token di SecureStore dan Supabase.
-   */
   const signOut = async () => {
-    // 0. Nonaktifkan token push perangkat ini sebelum sesi JWT dihapus (dibatasi timeout agar logout tidak tertahan)
     try {
       await Promise.race([
         deactivateCurrentDevicePushTokenAsync(),
@@ -148,11 +180,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       // Abaikan bila offline
     }
 
-    // 1. Bersihkan state lokal React secara instan
+    roleRequestIdRef.current += 1;
+    setPasswordRecoveryInProgress(false);
+    setIsPasswordRecovery(false);
     setSession(null);
     setUser(null);
+    setRole(null);
+    setIsRoleLoading(false);
 
-    // 2. Jalankan signOut pada Supabase dan bersihkan storage lokal SecureStore
     try {
       await supabase.auth.signOut();
     } catch {
@@ -164,17 +199,27 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     }
   };
 
+  const isLoading = isSessionLoading || isRoleLoading;
+  const isAdmin = Boolean(session && user && role === "admin");
+
   return (
-    <AuthContext.Provider value={{ session, user, isLoading, signOut }}>
+    <AuthContext.Provider
+      value={{
+        session,
+        user,
+        role,
+        isAdmin,
+        isPasswordRecovery,
+        isLoading,
+        setPasswordRecoveryMode,
+        signOut,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );
 };
 
-/**
- * Custom hook untuk mengakses status autentikasi global.
- * Menjamin type-safety dan melempar error deskriptif jika digunakan di luar AuthProvider.
- */
 export const useAuth = (): AuthContextType => {
   const context = useContext(AuthContext);
   if (context === undefined) {

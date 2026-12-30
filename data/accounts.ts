@@ -1,7 +1,6 @@
 import { DemoAccount } from '../types';
 
-// RUBRIK: Type & Array of Objects
+// RUBRIK: Type & Array of Objects (Placeholder akun demo publik — bukan akun produksi)
 export const DEMO_ACCOUNTS: DemoAccount[] = [
-  { id: 1, name: 'Keluarga Demo',  email: 'user@carefam.test',  role: 'user'  },
-  { id: 2, name: 'Admin CareFam',  email: 'admin@carefam.test', role: 'admin' },
+  { id: 1, name: 'Keluarga Demo', email: 'nama@contoh.id', role: 'user' },
 ];
